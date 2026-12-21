@@ -8,6 +8,7 @@ const { notFoundHandler, errorHandler } = require('./middleware/errorHandler');
 
 const authRoutes = require('./modules/auth/auth.routes');
 const ordersRoutes = require('./modules/orders/orders.routes');
+const ridersRoutes = require('./modules/riders/riders.routes');
 const evalRoutes = require('./modules/eval/eval.routes');
 
 const app = express();
@@ -32,6 +33,7 @@ app.get('/health', async (_req, res) => {
 
 app.use('/api/auth', authRoutes);
 app.use('/api/orders', ordersRoutes);
+app.use('/api/riders', ridersRoutes);
 
 if (env.ENABLE_EVAL_ACTORS) {
   app.use('/api/eval', evalRoutes);

@@ -1,9 +1,11 @@
-const { Worker } = require('bullmq');
 const { connectDB, disconnectDB } = require('./config/db');
-const { connectRedis, disconnectRedis, createRedisClient } = require('./config/redis');
+const { connectRedis, disconnectRedis } = require('./config/redis');
+const { createDispatchWorker } = require('./modules/dispatch/dispatch.worker');
+const { startOutboxPoller } = require('./modules/dispatch/outboxProcessor');
+const { closeDispatchQueue } = require('./modules/dispatch/dispatch.queue');
 
-let workerConnection;
-let dispatchWorker;
+let workerHandle;
+let outboxPoller;
 
 async function startWorker() {
   await connectDB();
@@ -12,24 +14,8 @@ async function startWorker() {
   await connectRedis();
   console.log('[Worker] Redis connected');
 
-  workerConnection = createRedisClient();
-
-  // BullMQ worker skeleton for Phase 1; dispatch logic will be added in Phase 2+
-  dispatchWorker = new Worker(
-    'order-dispatch',
-    async (job) => {
-      console.log(`[Worker] Received job ${job.id} (${job.name}) - dispatch not yet enabled`);
-      return { acknowledged: true };
-    },
-    {
-      connection: workerConnection,
-      concurrency: 5,
-    }
-  );
-
-  dispatchWorker.on('failed', (job, err) => {
-    console.error(`[Worker] Job ${job?.id} failed:`, err.message);
-  });
+  workerHandle = createDispatchWorker({ concurrency: 5 });
+  outboxPoller = startOutboxPoller();
 
   console.log('[Worker] Tomato Live worker started and listening on queue: order-dispatch');
 }
@@ -37,13 +23,15 @@ async function startWorker() {
 async function shutdown(signal) {
   console.log(`[Worker] Received ${signal}, shutting down gracefully...`);
   try {
-    if (dispatchWorker) {
-      await dispatchWorker.close();
+    if (outboxPoller) {
+      outboxPoller.stop();
+      console.log('[Worker] Outbox poller stopped');
+    }
+    if (workerHandle) {
+      await workerHandle.close();
       console.log('[Worker] BullMQ worker closed');
     }
-    if (workerConnection) {
-      await workerConnection.quit();
-    }
+    await closeDispatchQueue();
     await disconnectDB();
     console.log('[Worker] MongoDB disconnected');
     await disconnectRedis();

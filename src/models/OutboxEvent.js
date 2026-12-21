@@ -35,6 +35,14 @@ const outboxEventSchema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
+    leaseExpiresAt: {
+      type: Date,
+      default: null,
+    },
+    lockedBy: {
+      type: String,
+      default: null,
+    },
     processedAt: {
       type: Date,
       default: null,
@@ -46,7 +54,7 @@ const outboxEventSchema = new mongoose.Schema(
 );
 
 outboxEventSchema.index({ eventType: 1, aggregateId: 1 }, { unique: true });
-outboxEventSchema.index({ status: 1, createdAt: 1 });
+outboxEventSchema.index({ status: 1, leaseExpiresAt: 1, createdAt: 1 });
 
 const OutboxEvent = mongoose.model('OutboxEvent', outboxEventSchema);
 

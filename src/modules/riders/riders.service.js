@@ -1,0 +1,105 @@
+const env = require('../../config/env');
+const { getRedisClient } = require('../../config/redis');
+const { Offer } = require('../../models/Offer');
+const { AppError } = require('../../middleware/errorHandler');
+
+const RIDERS_GEO_KEY = 'riders:geo';
+const RIDER_HEARTBEAT_PREFIX = 'rider:heartbeat:';
+
+function assertRiderSelfOrAdmin(riderId, user) {
+  if (user.role === 'admin') return;
+  if (user.role === 'rider' && user.id === riderId) return;
+  throw new AppError('You are not authorized to access or update this rider', 403, 'FORBIDDEN');
+}
+
+async function updateRiderLocation(riderId, { lat, lng }, user, options = {}) {
+  assertRiderSelfOrAdmin(riderId, user);
+
+  const redis = getRedisClient();
+  const ttlSeconds = options.heartbeatTtlSeconds || env.RIDER_HEARTBEAT_TTL_SECONDS;
+  const heartbeatKey = `${RIDER_HEARTBEAT_PREFIX}${riderId}`;
+
+  // Redis GEOADD expects: key, longitude, latitude, member
+  const pipeline = redis.pipeline();
+  pipeline.geoadd(RIDERS_GEO_KEY, lng, lat, riderId);
+  pipeline.set(heartbeatKey, String(Date.now()), 'EX', ttlSeconds);
+  await pipeline.exec();
+
+  return {
+    status: 'ok',
+    riderId,
+    lat,
+    lng,
+    heartbeatTtlSeconds: ttlSeconds,
+  };
+}
+
+async function findNearbyOnlineRiders({ lng, lat, radiusKm = env.DISPATCH_SEARCH_RADIUS_KM }) {
+  const redis = getRedisClient();
+
+  // GEOSEARCH riders:geo FROMLONLAT <lng> <lat> BYRADIUS <radiusKm> km ASC WITHDIST
+  const results = await redis.geosearch(
+    RIDERS_GEO_KEY,
+    'FROMLONLAT',
+    lng,
+    lat,
+    'BYRADIUS',
+    radiusKm,
+    'km',
+    'ASC',
+    'WITHDIST'
+  );
+
+  if (!results || results.length === 0) {
+    return [];
+  }
+
+  const pipeline = redis.pipeline();
+  for (const [riderId] of results) {
+    pipeline.exists(`${RIDER_HEARTBEAT_PREFIX}${riderId}`);
+  }
+  const heartbeatChecks = await pipeline.exec();
+
+  const onlineRiders = [];
+  for (let i = 0; i < results.length; i += 1) {
+    const [riderId, distStr] = results[i];
+    const [err, exists] = heartbeatChecks[i];
+    if (!err && exists === 1) {
+      onlineRiders.push({
+        riderId,
+        distanceKm: Number.parseFloat(distStr),
+      });
+    }
+  }
+
+  return onlineRiders;
+}
+
+async function getRiderPendingOffers(riderId, user) {
+  assertRiderSelfOrAdmin(riderId, user);
+
+  const now = new Date();
+  const offers = await Offer.find({
+    riderId,
+    status: 'PENDING',
+    expiresAt: { $gt: now },
+  })
+    .sort({ createdAt: -1 })
+    .lean();
+
+  return {
+    offers: offers.map((o) => ({
+      offer_id: o.offerId,
+      order_id: o.orderId,
+    })),
+  };
+}
+
+module.exports = {
+  RIDERS_GEO_KEY,
+  RIDER_HEARTBEAT_PREFIX,
+  assertRiderSelfOrAdmin,
+  updateRiderLocation,
+  findNearbyOnlineRiders,
+  getRiderPendingOffers,
+};

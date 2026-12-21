@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const { Order } = require('../../models/Order');
 const { User } = require('../../models/User');
+const { Offer } = require('../../models/Offer');
 const { IdempotencyKey } = require('../../models/IdempotencyKey');
 const { OutboxEvent } = require('../../models/OutboxEvent');
 const { AppError } = require('../../middleware/errorHandler');
@@ -231,6 +232,40 @@ async function updateOrderStatus(orderId, nextStatus, reason, user) {
       if (!err || err.code !== 11000) {
         throw err;
       }
+    }
+  }
+
+  if (nextStatus === 'CANCELLED') {
+    // Release any PENDING offer's reserved capacity at most once
+    const cancelledOffer = await Offer.findOneAndUpdate(
+      { orderId, status: 'PENDING' },
+      { $set: { status: 'CANCELLED' } },
+      { new: true }
+    );
+    if (cancelledOffer) {
+      await User.updateOne(
+        { id: cancelledOffer.riderId, reservedOrderCount: { $gt: 0 } },
+        { $inc: { reservedOrderCount: -1 } }
+      );
+    }
+  }
+
+  if (nextStatus === 'DELIVERED' || nextStatus === 'CANCELLED') {
+    // Release assigned rider's active capacity at most once
+    const releasedOrder = await Order.findOneAndUpdate(
+      {
+        id: orderId,
+        assignedRiderId: { $ne: null },
+        capacityReleased: false,
+      },
+      { $set: { capacityReleased: true } },
+      { new: true }
+    );
+    if (releasedOrder && releasedOrder.assignedRiderId) {
+      await User.updateOne(
+        { id: releasedOrder.assignedRiderId, activeOrderCount: { $gt: 0 } },
+        { $inc: { activeOrderCount: -1 } }
+      );
     }
   }
 

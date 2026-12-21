@@ -68,6 +68,10 @@ const orderSchema = new mongoose.Schema(
       type: String,
       default: null,
     },
+    capacityReleased: {
+      type: Boolean,
+      default: false,
+    },
     version: {
       type: Number,
       default: 0,

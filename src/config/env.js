@@ -15,6 +15,14 @@ const envSchema = z.object({
     .optional()
     .transform((val) => val === 'true' || val === '1'),
   WEBHOOK_SECRET: z.string().default('whsec_aiopen_r2_test'),
+
+  // Phase 2: Location & Dispatch configuration
+  DISPATCH_SEARCH_RADIUS_KM: z.coerce.number().positive().default(10),
+  RIDER_HEARTBEAT_TTL_SECONDS: z.coerce.number().int().positive().default(60),
+  OFFER_EXPIRY_MS: z.coerce.number().int().positive().default(30000),
+  OUTBOX_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(500),
+  OUTBOX_LEASE_MS: z.coerce.number().int().positive().default(10000),
+  DISPATCH_RETRY_DELAY_MS: z.coerce.number().int().positive().default(3000),
 });
 
 const parsed = envSchema.safeParse(process.env);

@@ -44,6 +44,16 @@ const userSchema = new mongoose.Schema(
       default: 0,
       min: 0,
     },
+    reservedOrderCount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    isAvailable: {
+      type: Boolean,
+      default: true,
+      index: true,
+    },
     location: {
       lat: { type: Number },
       lng: { type: Number },
