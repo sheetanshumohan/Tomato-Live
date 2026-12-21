@@ -8,6 +8,8 @@ const { AppError } = require('../../middleware/errorHandler');
 const { findNearbyOnlineRiders } = require('../riders/riders.service');
 const { getDispatchQueue } = require('./dispatch.queue');
 
+const ACTIVE_BULLMQ_STATES = new Set(['waiting', 'delayed', 'active', 'prioritized']);
+
 function hasValidLocation(location) {
   return (
     location &&
@@ -24,7 +26,7 @@ function hasValidLocation(location) {
 
 async function publishOfferNotification(offer) {
   const redis = getRedisClient();
-  await redis.publish(
+  const subscriberCount = await redis.publish(
     `rider:offers:${offer.riderId}`,
     JSON.stringify({
       type: 'OFFER_CREATED',
@@ -34,18 +36,76 @@ async function publishOfferNotification(offer) {
       expires_at: offer.expiresAt,
     })
   );
-  await Offer.updateOne(
-    { offerId: offer.offerId, notificationSentAt: null },
-    { $set: { notificationSentAt: new Date() } }
-  );
+
+  // Only mark delivered when at least one Redis subscriber actually received it;
+  // otherwise PENDING Offer in MongoDB remains authoritative for reconnect sync.
+  if (subscriberCount > 0) {
+    await Offer.updateOne(
+      { offerId: offer.offerId, notificationSentAt: null },
+      { $set: { notificationSentAt: new Date() } }
+    );
+  }
+
+  return { subscriberCount };
+}
+
+/**
+ * Ensures a BullMQ job is genuinely queued/active. If an existing job with the
+ * deterministic ID is in a terminal state (e.g. 'failed'), it retires the old job
+ * and schedules a fresh generation job, returning { scheduled: true, jobId, generation }.
+ */
+async function ensureBullMQJobScheduled({
+  queue,
+  baseJobId,
+  generation = 0,
+  jobName,
+  data,
+  delay = 0,
+}) {
+  const currentJobId = generation === 0 ? baseJobId : `${baseJobId}-gen-${generation}`;
+  const existingJob = await queue.getJob(currentJobId);
+
+  if (existingJob) {
+    const existingState = await existingJob.getState();
+    if (ACTIVE_BULLMQ_STATES.has(existingState)) {
+      return { scheduled: true, jobId: currentJobId, generation, state: existingState };
+    }
+    if (existingState === 'completed') {
+      return { scheduled: true, jobId: currentJobId, generation, state: existingState };
+    }
+    // Terminal 'failed' (or unknown): retire safely and move to next generation
+    await existingJob.remove().catch(() => {});
+  }
+
+  const targetGen = existingJob ? generation + 1 : generation;
+  const targetJobId = targetGen === 0 ? baseJobId : `${baseJobId}-gen-${targetGen}`;
+
+  const addedJob = await queue.add(jobName, data, {
+    delay,
+    jobId: targetJobId,
+  });
+
+  const confirmedJob = await queue.getJob(addedJob.id);
+  const confirmedState = confirmedJob ? await confirmedJob.getState() : null;
+
+  if (!confirmedState || confirmedState === 'failed') {
+    return { scheduled: false, jobId: targetJobId, generation: targetGen, state: confirmedState };
+  }
+
+  return { scheduled: true, jobId: targetJobId, generation: targetGen, state: confirmedState };
 }
 
 async function scheduleOfferExpiryJob(offer, options = {}) {
   const queue = options.queue || getDispatchQueue();
   const delay = Math.max(0, new Date(offer.expiresAt).getTime() - Date.now());
-  await queue.add(
-    'expire-offer',
-    {
+  const generation = offer.expiryJobGeneration || 0;
+
+  const result = await ensureBullMQJobScheduled({
+    queue,
+    baseJobId: `expire-${offer.offerId}`,
+    generation,
+    jobName: 'expire-offer',
+    data: {
       offerId: offer.offerId,
       orderId: offer.orderId,
       riderId: offer.riderId,
@@ -54,36 +114,56 @@ async function scheduleOfferExpiryJob(offer, options = {}) {
       retryDelayMs: options.retryDelayMs,
       maxRetryDelayMs: options.maxRetryDelayMs,
     },
-    {
-      delay,
-      jobId: `expire-${offer.offerId}`,
-    }
-  );
-  await Offer.updateOne(
-    { offerId: offer.offerId, expiryJobScheduledAt: null },
-    { $set: { expiryJobScheduledAt: new Date() } }
-  );
+    delay,
+  });
+
+  if (result.scheduled) {
+    await Offer.updateOne(
+      { offerId: offer.offerId },
+      {
+        $set: {
+          expiryJobScheduledAt: new Date(),
+          expiryJobGeneration: result.generation,
+        },
+      }
+    );
+  }
+
+  return result;
 }
 
 async function scheduleNextDispatchJob(expiredOffer, options = {}) {
   const queue = options.queue || getDispatchQueue();
-  await queue.add(
-    'dispatch-order',
-    {
+  const generation = expiredOffer.nextDispatchGeneration || 0;
+
+  const result = await ensureBullMQJobScheduled({
+    queue,
+    baseJobId: `dispatch-${expiredOffer.orderId}-attempt-${expiredOffer.attemptNumber + 1}`,
+    generation,
+    jobName: 'dispatch-order',
+    data: {
       orderId: expiredOffer.orderId,
       offerExpiryMs: options.offerExpiryMs,
       searchRadiusKm: options.searchRadiusKm,
       retryDelayMs: options.retryDelayMs,
       maxRetryDelayMs: options.maxRetryDelayMs,
     },
-    {
-      jobId: `dispatch-${expiredOffer.orderId}-attempt-${expiredOffer.attemptNumber + 1}`,
-    }
-  );
-  await Offer.updateOne(
-    { offerId: expiredOffer.offerId, nextDispatchScheduledAt: null },
-    { $set: { nextDispatchScheduledAt: new Date() } }
-  );
+    delay: 0,
+  });
+
+  if (result.scheduled) {
+    await Offer.updateOne(
+      { offerId: expiredOffer.offerId },
+      {
+        $set: {
+          nextDispatchScheduledAt: new Date(),
+          nextDispatchGeneration: result.generation,
+        },
+      }
+    );
+  }
+
+  return result;
 }
 
 async function dispatchOrder(orderId, options = {}) {
@@ -141,7 +221,6 @@ async function dispatchOrder(orderId, options = {}) {
         let attemptOutcome = null;
 
         await session.withTransaction(async () => {
-          // Conditional write to Order serializes dispatch against concurrent cancellation
           const lockedOrder = await Order.findOneAndUpdate(
             {
               id: orderId,
@@ -232,7 +311,6 @@ async function dispatchOrder(orderId, options = {}) {
     return { dispatched: true, offer: createdOffer };
   }
 
-  // Capped exponential retry so READY orders are never permanently abandoned
   const nextDelay = Math.min(
     retryDelayMs * Math.pow(2, Math.min(retryCount, 6)),
     maxRetryDelayMs
@@ -363,7 +441,7 @@ async function expireOffer(offerId, options = {}) {
         return;
       }
 
-      await User.updateOne(
+      const riderRes = await User.updateOne(
         {
           id: expiredOffer.riderId,
           reservedOrderCount: { $gt: 0 },
@@ -371,6 +449,14 @@ async function expireOffer(offerId, options = {}) {
         { $inc: { reservedOrderCount: -1 } },
         { session }
       );
+
+      if (riderRes.matchedCount !== 1 || riderRes.modifiedCount !== 1) {
+        throw new AppError(
+          `Capacity invariant violated: unable to release reservedOrderCount for rider ${expiredOffer.riderId}`,
+          409,
+          'CAPACITY_INVARIANT_VIOLATION'
+        );
+      }
     });
   } finally {
     await session.endSession();
@@ -388,7 +474,9 @@ async function expireOffer(offerId, options = {}) {
 }
 
 module.exports = {
+  ACTIVE_BULLMQ_STATES,
   hasValidLocation,
+  ensureBullMQJobScheduled,
   publishOfferNotification,
   scheduleOfferExpiryJob,
   scheduleNextDispatchJob,

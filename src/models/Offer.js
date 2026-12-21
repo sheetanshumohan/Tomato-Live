@@ -39,6 +39,10 @@ const offerSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+    expiryJobGeneration: {
+      type: Number,
+      default: 0,
+    },
     notificationSentAt: {
       type: Date,
       default: null,
@@ -46,6 +50,10 @@ const offerSchema = new mongoose.Schema(
     nextDispatchScheduledAt: {
       type: Date,
       default: null,
+    },
+    nextDispatchGeneration: {
+      type: Number,
+      default: 0,
     },
   },
   {

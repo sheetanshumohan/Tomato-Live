@@ -72,6 +72,10 @@ const orderSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    dispatchGeneration: {
+      type: Number,
+      default: 0,
+    },
     version: {
       type: Number,
       default: 0,

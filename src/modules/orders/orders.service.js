@@ -8,7 +8,7 @@ const { OutboxEvent } = require('../../models/OutboxEvent');
 const { AppError } = require('../../middleware/errorHandler');
 const { validateTransition } = require('./orderStateMachine');
 
-const IDEMPOTENCY_PROCESSING_TTL_MS = 15000;
+const DEFAULT_IDEMPOTENCY_PROCESSING_TTL_MS = 15000;
 
 function hashPayload(payload) {
   return crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
@@ -56,18 +56,24 @@ async function waitForInFlightIdempotency(filter, requestHash) {
   );
 }
 
-async function claimIdempotencyKey(filter, requestHash) {
+async function claimIdempotencyKey(
+  filter,
+  requestHash,
+  processingTtlMs = DEFAULT_IDEMPOTENCY_PROCESSING_TTL_MS
+) {
   const now = new Date();
-  const processingExpiresAt = new Date(now.getTime() + IDEMPOTENCY_PROCESSING_TTL_MS);
+  const processingExpiresAt = new Date(now.getTime() + processingTtlMs);
+  const initialToken = crypto.randomUUID();
 
   try {
     const record = await IdempotencyKey.create({
       ...filter,
       requestHash,
       status: 'PROCESSING',
+      processingToken: initialToken,
       processingExpiresAt,
     });
-    return { kind: 'CLAIMED', record };
+    return { kind: 'CLAIMED', record, processingToken: initialToken };
   } catch (err) {
     if (!err || err.code !== 11000) {
       throw err;
@@ -111,6 +117,7 @@ async function claimIdempotencyKey(filter, requestHash) {
     }
 
     if (shouldReclaim) {
+      const newToken = crypto.randomUUID();
       const reclaimed = await IdempotencyKey.findOneAndUpdate(
         {
           ...filter,
@@ -123,17 +130,17 @@ async function claimIdempotencyKey(filter, requestHash) {
         {
           $set: {
             status: 'PROCESSING',
-            processingExpiresAt: new Date(Date.now() + IDEMPOTENCY_PROCESSING_TTL_MS),
+            processingToken: newToken,
+            processingExpiresAt: new Date(Date.now() + processingTtlMs),
           },
         },
         { new: true }
       );
 
       if (reclaimed) {
-        return { kind: 'CLAIMED', record: reclaimed };
+        return { kind: 'CLAIMED', record: reclaimed, processingToken: newToken };
       }
 
-      // Another worker reclaimed it concurrently; check its outcome
       const after = await IdempotencyKey.findOne(filter);
       if (after && after.status === 'COMPLETED') {
         return {
@@ -152,7 +159,10 @@ async function claimIdempotencyKey(filter, requestHash) {
   }
 }
 
-async function createOrder({ customerId, restaurantId, items, total, idempotencyKey }) {
+async function createOrder(
+  { customerId, restaurantId, items, total, idempotencyKey },
+  options = {}
+) {
   if (!idempotencyKey || !idempotencyKey.trim()) {
     throw new AppError('Idempotency-Key header is required', 400, 'MISSING_IDEMPOTENCY_KEY');
   }
@@ -178,7 +188,8 @@ async function createOrder({ customerId, restaurantId, items, total, idempotency
     actorId: customerId,
   };
 
-  const claim = await claimIdempotencyKey(filter, requestHash);
+  const processingTtlMs = options.processingTtlMs ?? DEFAULT_IDEMPOTENCY_PROCESSING_TTL_MS;
+  const claim = await claimIdempotencyKey(filter, requestHash, processingTtlMs);
   if (claim.kind === 'COMPLETED') {
     return {
       statusCode: claim.statusCode,
@@ -187,9 +198,14 @@ async function createOrder({ customerId, restaurantId, items, total, idempotency
   }
 
   const idemRecord = claim.record;
+  const processingToken = claim.processingToken;
   const session = await mongoose.startSession();
   try {
     let responseBody = null;
+
+    if (typeof options.onBeforeTransaction === 'function') {
+      await options.onBeforeTransaction({ idemRecord, processingToken });
+    }
 
     await session.withTransaction(async () => {
       const restaurant = await User.findOne({ id: restaurantId, role: 'restaurant' }).session(session);
@@ -213,8 +229,13 @@ async function createOrder({ customerId, restaurantId, items, total, idempotency
 
       responseBody = order.toJSON();
 
-      await IdempotencyKey.updateOne(
-        { _id: idemRecord._id },
+      // Fencing check: complete ONLY if still PROCESSING with our exact processingToken
+      const completed = await IdempotencyKey.findOneAndUpdate(
+        {
+          _id: idemRecord._id,
+          status: 'PROCESSING',
+          processingToken,
+        },
         {
           $set: {
             status: 'COMPLETED',
@@ -222,8 +243,16 @@ async function createOrder({ customerId, restaurantId, items, total, idempotency
             responseBody,
           },
         },
-        { session }
+        { new: true, session }
       );
+
+      if (!completed) {
+        throw new AppError(
+          'Idempotency lease was reclaimed by another request',
+          409,
+          'IDEMPOTENCY_LEASE_LOST'
+        );
+      }
     });
 
     return {
@@ -231,8 +260,9 @@ async function createOrder({ customerId, restaurantId, items, total, idempotency
       body: responseBody,
     };
   } catch (err) {
+    // Conditional failure update: stale worker must never clobber a reclaimed key
     await IdempotencyKey.updateOne(
-      { _id: idemRecord._id, status: 'PROCESSING' },
+      { _id: idemRecord._id, status: 'PROCESSING', processingToken },
       { $set: { status: 'FAILED' } }
     );
     throw err;
@@ -345,20 +375,34 @@ async function updateOrderStatus(orderId, nextStatus, reason, user) {
           { new: true, session }
         );
         if (cancelledOffer) {
-          await User.updateOne(
+          const decReserved = await User.updateOne(
             { id: cancelledOffer.riderId, reservedOrderCount: { $gt: 0 } },
             { $inc: { reservedOrderCount: -1 } },
             { session }
           );
+          if (decReserved.matchedCount !== 1 || decReserved.modifiedCount !== 1) {
+            throw new AppError(
+              `Capacity invariant violated: unable to release reservedOrderCount for rider ${cancelledOffer.riderId}`,
+              409,
+              'CAPACITY_INVARIANT_VIOLATION'
+            );
+          }
         }
       }
 
       if (shouldReleaseAssignedCapacity) {
-        await User.updateOne(
+        const decActive = await User.updateOne(
           { id: updatedOrder.assignedRiderId, activeOrderCount: { $gt: 0 } },
           { $inc: { activeOrderCount: -1 } },
           { session }
         );
+        if (decActive.matchedCount !== 1 || decActive.modifiedCount !== 1) {
+          throw new AppError(
+            `Capacity invariant violated: unable to release activeOrderCount for rider ${updatedOrder.assignedRiderId}`,
+            409,
+            'CAPACITY_INVARIANT_VIOLATION'
+          );
+        }
       }
 
       updatedOrderJson = updatedOrder.toJSON();

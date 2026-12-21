@@ -1,6 +1,7 @@
 const crypto = require('crypto');
 const env = require('../../config/env');
 const { OutboxEvent } = require('../../models/OutboxEvent');
+const { Order } = require('../../models/Order');
 const { Offer } = require('../../models/Offer');
 const { getDispatchQueue } = require('./dispatch.queue');
 const dispatchService = require('./dispatch.service');
@@ -112,11 +113,13 @@ async function recoverDispatchState(options = {}) {
     .lean();
 
   for (const offer of unscheduledOrOverdue) {
-    await dispatchService.scheduleOfferExpiryJob(offer, { ...options, queue });
-    summary.recoveredExpiryJobs += 1;
+    const res = await dispatchService.scheduleOfferExpiryJob(offer, { ...options, queue });
+    if (res.scheduled) {
+      summary.recoveredExpiryJobs += 1;
+    }
   }
 
-  // 2. Recover PENDING offers whose notification was not yet sent
+  // 2. Recover PENDING offers whose notification was not yet delivered to a live subscriber
   const unnotified = await Offer.find({
     status: 'PENDING',
     notificationSentAt: null,
@@ -127,14 +130,16 @@ async function recoverDispatchState(options = {}) {
 
   for (const offer of unnotified) {
     try {
-      await dispatchService.publishOfferNotification(offer);
-      summary.recoveredNotifications += 1;
+      const pub = await dispatchService.publishOfferNotification(offer);
+      if (pub.subscriberCount > 0) {
+        summary.recoveredNotifications += 1;
+      }
     } catch {
-      // Will retry on next recovery sweep
+      // Will retry on next sweep
     }
   }
 
-  // 3. Recover EXPIRED offers where next-rider dispatch was not scheduled
+  // 3. Recover EXPIRED offers where next-rider dispatch was not scheduled (or failed)
   const unscheduledNext = await Offer.find({
     status: 'EXPIRED',
     nextDispatchScheduledAt: null,
@@ -143,11 +148,122 @@ async function recoverDispatchState(options = {}) {
     .lean();
 
   for (const offer of unscheduledNext) {
-    await dispatchService.scheduleNextDispatchJob(offer, { ...options, queue });
-    summary.recoveredNextDispatches += 1;
+    const res = await dispatchService.scheduleNextDispatchJob(offer, { ...options, queue });
+    if (res.scheduled) {
+      summary.recoveredNextDispatches += 1;
+    }
+  }
+
+  // Also check EXPIRED offers that WERE marked scheduled, in case their BullMQ job terminally failed
+  const maybeFailedNext = await Offer.find({
+    status: 'EXPIRED',
+    nextDispatchScheduledAt: { $ne: null },
+  })
+    .sort({ updatedAt: -1 })
+    .limit(50)
+    .lean();
+
+  for (const offer of maybeFailedNext) {
+    const baseJobId = `dispatch-${offer.orderId}-attempt-${offer.attemptNumber + 1}`;
+    const gen = offer.nextDispatchGeneration || 0;
+    const jobId = gen === 0 ? baseJobId : `${baseJobId}-gen-${gen}`;
+    const existing = await queue.getJob(jobId);
+    if (existing) {
+      const state = await existing.getState();
+      if (state === 'failed') {
+        const res = await dispatchService.scheduleNextDispatchJob(offer, { ...options, queue });
+        if (res.scheduled) {
+          summary.recoveredNextDispatches += 1;
+        }
+      }
+    }
   }
 
   return summary;
+}
+
+/**
+ * Reconciles orphan READY orders that have no assigned rider, no PENDING offer,
+ * no active/pending outbox event, and no active/waiting/delayed dispatch job.
+ */
+async function reconcileOrphanReadyOrders(options = {}) {
+  const queue = options.queue || getDispatchQueue();
+  const now = new Date();
+  let reconciled = 0;
+
+  const readyOrders = await Order.find({
+    status: 'READY',
+    assignedRiderId: null,
+  })
+    .limit(50)
+    .lean();
+
+  if (readyOrders.length === 0) {
+    return { reconciled: 0 };
+  }
+
+  const activeJobs = await queue.getJobs(['waiting', 'delayed', 'active', 'prioritized']);
+  const ordersWithActiveDispatchJob = new Set();
+  for (const job of activeJobs) {
+    if (job && job.name === 'dispatch-order' && job.data && job.data.orderId) {
+      ordersWithActiveDispatchJob.add(job.data.orderId);
+    }
+  }
+
+  for (const order of readyOrders) {
+    if (ordersWithActiveDispatchJob.has(order.id)) {
+      continue;
+    }
+
+    const pendingOffer = await Offer.findOne({ orderId: order.id, status: 'PENDING' }).lean();
+    if (pendingOffer) {
+      continue;
+    }
+
+    const activeOutbox = await OutboxEvent.findOne({
+      eventType: 'ORDER_READY',
+      aggregateId: order.id,
+      $or: [
+        { status: 'PENDING' },
+        { status: 'PROCESSING', leaseExpiresAt: { $gt: now } },
+      ],
+    }).lean();
+    if (activeOutbox) {
+      continue;
+    }
+
+    // Atomically increment dispatchGeneration so parallel reconcilers cannot duplicate work
+    const claimed = await Order.findOneAndUpdate(
+      {
+        id: order.id,
+        status: 'READY',
+        assignedRiderId: null,
+        dispatchGeneration: order.dispatchGeneration || 0,
+      },
+      { $inc: { dispatchGeneration: 1 } },
+      { new: true }
+    );
+
+    if (!claimed) {
+      continue;
+    }
+
+    const jobId = `dispatch-reconcile-${claimed.id}-gen-${claimed.dispatchGeneration}`;
+    await queue.add(
+      'dispatch-order',
+      {
+        orderId: claimed.id,
+        offerExpiryMs: options.offerExpiryMs,
+        searchRadiusKm: options.searchRadiusKm,
+        retryDelayMs: options.retryDelayMs,
+        maxRetryDelayMs: options.maxRetryDelayMs,
+      },
+      { jobId }
+    );
+    reconciled += 1;
+  }
+
+  return { reconciled };
 }
 
 function startOutboxPoller(options = {}) {
@@ -162,6 +278,7 @@ function startOutboxPoller(options = {}) {
     try {
       await processOutboxOnce({ ...options, workerId });
       await recoverDispatchState(options);
+      await reconcileOrphanReadyOrders(options);
     } catch (err) {
       if (env.NODE_ENV !== 'test') {
         console.error('[Outbox] Poller/recovery error:', err.message);
@@ -183,5 +300,6 @@ module.exports = {
   claimNextOutboxEvent,
   processOutboxOnce,
   recoverDispatchState,
+  reconcileOrphanReadyOrders,
   startOutboxPoller,
 };

@@ -95,6 +95,24 @@ async function getRiderPendingOffers(riderId, user) {
   };
 }
 
+async function getOutstandingOffersForSync(riderId) {
+  const now = new Date();
+  const offers = await Offer.find({
+    riderId,
+    status: 'PENDING',
+    expiresAt: { $gt: now },
+  })
+    .sort({ createdAt: 1 })
+    .lean();
+
+  return offers.map((o) => ({
+    offer_id: o.offerId,
+    order_id: o.orderId,
+    expires_at: o.expiresAt,
+    attempt_number: o.attemptNumber,
+  }));
+}
+
 module.exports = {
   RIDERS_GEO_KEY,
   RIDER_HEARTBEAT_PREFIX,
@@ -102,4 +120,5 @@ module.exports = {
   updateRiderLocation,
   findNearbyOnlineRiders,
   getRiderPendingOffers,
+  getOutstandingOffersForSync,
 };

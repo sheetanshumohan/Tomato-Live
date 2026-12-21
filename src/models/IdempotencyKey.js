@@ -27,6 +27,10 @@ const idempotencyKeySchema = new mongoose.Schema(
       enum: ['PROCESSING', 'COMPLETED', 'FAILED'],
       default: 'PROCESSING',
     },
+    processingToken: {
+      type: String,
+      default: null,
+    },
     responseStatus: {
       type: Number,
       default: null,
