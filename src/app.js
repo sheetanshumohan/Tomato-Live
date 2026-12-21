@@ -1,0 +1,43 @@
+const express = require('express');
+const cors = require('cors');
+const helmet = require('helmet');
+const env = require('./config/env');
+const { getDBStatus } = require('./config/db');
+const { getRedisStatus } = require('./config/redis');
+const { notFoundHandler, errorHandler } = require('./middleware/errorHandler');
+
+const authRoutes = require('./modules/auth/auth.routes');
+const ordersRoutes = require('./modules/orders/orders.routes');
+const evalRoutes = require('./modules/eval/eval.routes');
+
+const app = express();
+
+app.use(helmet());
+app.use(cors());
+app.use(express.json({ limit: '1mb' }));
+
+app.get('/health', async (_req, res) => {
+  const mongodb = getDBStatus();
+  const redis = await getRedisStatus();
+  const healthy = mongodb === 'connected' && redis === 'connected';
+
+  return res.status(healthy ? 200 : 503).json({
+    status: healthy ? 'ok' : 'degraded',
+    service: 'tomato-live-api',
+    mongodb,
+    redis,
+    timestamp: new Date().toISOString(),
+  });
+});
+
+app.use('/api/auth', authRoutes);
+app.use('/api/orders', ordersRoutes);
+
+if (env.ENABLE_EVAL_ACTORS) {
+  app.use('/api/eval', evalRoutes);
+}
+
+app.use(notFoundHandler);
+app.use(errorHandler);
+
+module.exports = app;
