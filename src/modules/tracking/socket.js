@@ -96,68 +96,100 @@ async function cleanupRiderOfferSubscriptionIfEmpty(riderId) {
   }
 }
 
-async function initializeRiderSocket(socket) {
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function initializeRiderSocket(socket, options = {}) {
   const riderId = socket.user.id;
+  const maxRetries = options.maxRetries ?? env.RIDER_SYNC_MAX_RETRIES;
+  const retryDelayMs = options.retryDelayMs ?? env.RIDER_SYNC_RETRY_DELAY_MS;
+
   socket.data.riderSyncReady = false;
 
   // 2. Join the rider-specific room
   socket.join(`rider:${riderId}`);
 
-  let initOfferUnsub = null;
-  let buffActive = true;
-  const offerBuffer = [];
-
   try {
-    // 3 & 4. Establish Redis offer subscription and buffer incoming offer events during init
-    initOfferUnsub = await trackingService.subscribeToRiderOffers(riderId, (event) => {
-      if (buffActive) {
-        offerBuffer.push(event);
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      if (socket.disconnected) {
+        return;
       }
-    });
 
-    await ensureRiderOfferSubscription(riderId);
+      let initOfferUnsub = null;
+      let buffActive = true;
+      const offerBuffer = [];
 
-    if (socket.disconnected) {
-      return;
-    }
+      try {
+        // 3 & 4. Establish Redis offer subscription and buffer incoming offer events during init
+        initOfferUnsub = await trackingService.subscribeToRiderOffers(riderId, (event) => {
+          if (buffActive) {
+            offerBuffer.push(event);
+          }
+        });
 
-    // 5. Query MongoDB for outstanding PENDING offers
-    const offers = await ridersService.getOutstandingOffersForSync(riderId);
+        await ensureRiderOfferSubscription(riderId);
 
-    if (socket.disconnected) {
-      return;
-    }
+        if (socket.disconnected) {
+          return;
+        }
 
-    // 6, 7, 8, 9. Synchronously emit offers:sync, deduplicate & flush buffer, enable live forwarding
-    socket.emit('offers:sync', { offers });
+        // 5. Query MongoDB for outstanding PENDING offers
+        const offers = await ridersService.getOutstandingOffersForSync(riderId);
 
-    const seenOfferIds = new Set(offers.map((o) => o.offer_id));
-    for (const bufferedOffer of offerBuffer) {
-      if (bufferedOffer && bufferedOffer.offer_id && !seenOfferIds.has(bufferedOffer.offer_id)) {
-        seenOfferIds.add(bufferedOffer.offer_id);
-        socket.emit('offer:created', bufferedOffer);
+        if (socket.disconnected) {
+          return;
+        }
+
+        // 6, 7, 8, 9. Synchronously emit offers:sync, deduplicate & flush buffer, enable live forwarding
+        socket.emit('offers:sync', { offers });
+
+        const seenOfferIds = new Set(offers.map((o) => o.offer_id));
+        for (const bufferedOffer of offerBuffer) {
+          if (bufferedOffer && bufferedOffer.offer_id && !seenOfferIds.has(bufferedOffer.offer_id)) {
+            seenOfferIds.add(bufferedOffer.offer_id);
+            socket.emit('offer:created', bufferedOffer);
+          }
+        }
+
+        buffActive = false;
+        socket.data.riderSyncReady = true;
+
+        const unsub = initOfferUnsub;
+        initOfferUnsub = null;
+        if (unsub) {
+          unsub().catch(() => {});
+        }
+        return;
+      } catch {
+        buffActive = false;
+        socket.data.riderSyncReady = false;
+        if (initOfferUnsub) {
+          await initOfferUnsub().catch(() => {});
+          initOfferUnsub = null;
+        }
+        if (attempt < maxRetries && !socket.disconnected) {
+          const delay = retryDelayMs * Math.pow(2, attempt);
+          await sleep(delay);
+        }
+      } finally {
+        buffActive = false;
+        if (initOfferUnsub) {
+          await initOfferUnsub().catch(() => {});
+        }
       }
     }
 
-    buffActive = false;
-    socket.data.riderSyncReady = true;
-
-    const unsub = initOfferUnsub;
-    initOfferUnsub = null;
-    if (unsub) {
-      unsub().catch(() => {});
-    }
-  } catch {
-    buffActive = false;
+    // All retries exhausted: never emit empty offers:sync or set riderSyncReady=true
     if (!socket.disconnected) {
-      socket.emit('offers:sync', { offers: [] });
-      socket.data.riderSyncReady = true;
+      socket.data.riderSyncReady = false;
+      socket.emit('offers:sync:error', {
+        code: 'RIDER_SYNC_FAILED',
+        message: 'Unable to synchronize outstanding offers; please reconnect',
+      });
+      socket.disconnect(true);
     }
   } finally {
-    buffActive = false;
-    if (initOfferUnsub) {
-      await initOfferUnsub().catch(() => {});
-    }
     if (socket.disconnected) {
       await cleanupRiderOfferSubscriptionIfEmpty(riderId);
     }

@@ -32,6 +32,8 @@ const envSchema = z.object({
   SSE_HEARTBEAT_INTERVAL_MS: z.coerce.number().int().positive().default(15000),
   SSE_TICKET_TTL_SECONDS: z.coerce.number().int().positive().default(60),
   SOCKET_ALLOWED_ORIGINS: z.string().optional(),
+  RIDER_SYNC_MAX_RETRIES: z.coerce.number().int().min(0).max(10).default(3),
+  RIDER_SYNC_RETRY_DELAY_MS: z.coerce.number().int().positive().default(150),
 });
 
 const parsed = envSchema.safeParse(process.env);
