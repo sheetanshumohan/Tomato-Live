@@ -1,6 +1,7 @@
 const { Server } = require('socket.io');
+const env = require('../../config/env');
 const { verifyToken } = require('../../utils/jwt');
-const { getOutstandingOffersForSync } = require('../riders/riders.service');
+const ridersService = require('../riders/riders.service');
 const trackingService = require('./tracking.service');
 
 let ioInstance = null;
@@ -58,8 +59,15 @@ async function ensureRiderOfferSubscription(riderId) {
 
   const promise = (async () => {
     const unsubscribe = await trackingService.subscribeToRiderOffers(riderId, (event) => {
-      if (ioInstance) {
-        ioInstance.to(`rider:${riderId}`).emit('offer:created', event);
+      if (!ioInstance) return;
+      const room = ioInstance.sockets.adapter.rooms.get(`rider:${riderId}`);
+      if (!room) return;
+      for (const socketId of room) {
+        const target = ioInstance.sockets.sockets.get(socketId);
+        // Only forward live events to sockets that have completed offers:sync
+        if (target && target.data && target.data.riderSyncReady === true) {
+          target.emit('offer:created', event);
+        }
       }
     });
     riderOfferUnsubscribers.set(riderId, unsubscribe);
@@ -88,11 +96,87 @@ async function cleanupRiderOfferSubscriptionIfEmpty(riderId) {
   }
 }
 
+async function initializeRiderSocket(socket) {
+  const riderId = socket.user.id;
+  socket.data.riderSyncReady = false;
+
+  // 2. Join the rider-specific room
+  socket.join(`rider:${riderId}`);
+
+  let initOfferUnsub = null;
+  let buffActive = true;
+  const offerBuffer = [];
+
+  try {
+    // 3 & 4. Establish Redis offer subscription and buffer incoming offer events during init
+    initOfferUnsub = await trackingService.subscribeToRiderOffers(riderId, (event) => {
+      if (buffActive) {
+        offerBuffer.push(event);
+      }
+    });
+
+    await ensureRiderOfferSubscription(riderId);
+
+    if (socket.disconnected) {
+      return;
+    }
+
+    // 5. Query MongoDB for outstanding PENDING offers
+    const offers = await ridersService.getOutstandingOffersForSync(riderId);
+
+    if (socket.disconnected) {
+      return;
+    }
+
+    // 6, 7, 8, 9. Synchronously emit offers:sync, deduplicate & flush buffer, enable live forwarding
+    socket.emit('offers:sync', { offers });
+
+    const seenOfferIds = new Set(offers.map((o) => o.offer_id));
+    for (const bufferedOffer of offerBuffer) {
+      if (bufferedOffer && bufferedOffer.offer_id && !seenOfferIds.has(bufferedOffer.offer_id)) {
+        seenOfferIds.add(bufferedOffer.offer_id);
+        socket.emit('offer:created', bufferedOffer);
+      }
+    }
+
+    buffActive = false;
+    socket.data.riderSyncReady = true;
+
+    const unsub = initOfferUnsub;
+    initOfferUnsub = null;
+    if (unsub) {
+      unsub().catch(() => {});
+    }
+  } catch {
+    buffActive = false;
+    if (!socket.disconnected) {
+      socket.emit('offers:sync', { offers: [] });
+      socket.data.riderSyncReady = true;
+    }
+  } finally {
+    buffActive = false;
+    if (initOfferUnsub) {
+      await initOfferUnsub().catch(() => {});
+    }
+    if (socket.disconnected) {
+      await cleanupRiderOfferSubscriptionIfEmpty(riderId);
+    }
+  }
+}
+
 function initSocketIO(httpServer) {
   const io = new Server(httpServer, {
     cors: {
-      origin: '*',
+      origin: env.SOCKET_ALLOWED_ORIGINS_LIST,
       methods: ['GET', 'POST'],
+      credentials: true,
+    },
+    allowRequest: (req, callback) => {
+      const origin = req.headers.origin;
+      if (!origin || env.SOCKET_ALLOWED_ORIGINS_LIST.includes(origin)) {
+        return callback(null, true);
+      }
+      return callback('Origin not allowed by CORS', false);
     },
   });
 
@@ -129,6 +213,9 @@ function initSocketIO(httpServer) {
 
     socket.on('order:subscribe', async (payload, ack) => {
       let initUnsubscribe = null;
+      let buffActive = true;
+      const buffer = [];
+
       try {
         const orderId = payload && typeof payload.orderId === 'string' ? payload.orderId.trim() : '';
         if (!orderId) {
@@ -138,35 +225,36 @@ function initSocketIO(httpServer) {
           return;
         }
 
-        // 1. Verify permission before subscribing to Redis
+        // 1. Verify access
         await trackingService.assertOrderTrackingAccess(orderId, socket.user);
 
-        // 2. Establish temporary buffered Redis subscription BEFORE snapshot retrieval
-        const buffer = [];
+        // 2. Establish temporary Redis subscription and buffer events
         initUnsubscribe = await trackingService.subscribeToOrderTracking(orderId, (event) => {
-          buffer.push(event);
+          if (buffActive) {
+            buffer.push(event);
+          }
         });
 
         if (socket.disconnected) {
           return;
         }
 
-        // 3. Retrieve snapshot while incoming events are safely buffered
+        // 3. Retrieve initial snapshot
         const snapshot = await trackingService.getInitialTrackingSnapshot(orderId, socket.user);
 
         if (socket.disconnected) {
           return;
         }
 
-        // 4. Join room & ensure shared room subscription before releasing init buffer
+        // 4. Ensure shared room subscription is ready BEFORE synchronous handoff
         await ensureRoomRedisSubscription(orderId);
-        socket.join(`order:${orderId}`);
-        subscribedOrders.add(orderId);
 
-        // 5. Detach init buffer listener, emit snapshot first, then flush buffered events
-        await initUnsubscribe();
-        initUnsubscribe = null;
+        if (socket.disconnected) {
+          return;
+        }
 
+        // 5, 6, 7, 8. Synchronous handoff in a single event-loop turn (zero async gap):
+        // Emit snapshot first -> flush buffer -> join room -> detach temporary listener
         socket.emit('order:snapshot', snapshot);
         if (typeof ack === 'function') {
           ack({ ok: true, snapshot });
@@ -175,7 +263,18 @@ function initSocketIO(httpServer) {
         for (const bufferedEvent of buffer) {
           socket.emit('order:tracking', bufferedEvent);
         }
+
+        socket.join(`order:${orderId}`);
+        subscribedOrders.add(orderId);
+
+        buffActive = false;
+        const unsub = initUnsubscribe;
+        initUnsubscribe = null;
+        if (unsub) {
+          unsub().catch(() => {});
+        }
       } catch (err) {
+        buffActive = false;
         const errPayload = {
           ok: false,
           error: {
@@ -186,6 +285,7 @@ function initSocketIO(httpServer) {
         if (typeof ack === 'function') ack(errPayload);
         else socket.emit('order:error', errPayload.error);
       } finally {
+        buffActive = false;
         if (initUnsubscribe) {
           await initUnsubscribe().catch(() => {});
         }
@@ -213,30 +313,8 @@ function initSocketIO(httpServer) {
       }
     });
 
-    // Rider live offer bridge + reconnect synchronization
     if (socket.user.role === 'rider') {
-      const riderId = socket.user.id;
-      socket.join(`rider:${riderId}`);
-
-      ensureRiderOfferSubscription(riderId)
-        .then(async () => {
-          if (socket.disconnected) {
-            await cleanupRiderOfferSubscriptionIfEmpty(riderId);
-          }
-        })
-        .catch(() => {});
-
-      getOutstandingOffersForSync(riderId)
-        .then((offers) => {
-          if (!socket.disconnected) {
-            socket.emit('offers:sync', { offers });
-          }
-        })
-        .catch(() => {
-          if (!socket.disconnected) {
-            socket.emit('offers:sync', { offers: [] });
-          }
-        });
+      initializeRiderSocket(socket);
     }
   });
 

@@ -31,6 +31,7 @@ const envSchema = z.object({
   AVERAGE_RIDER_SPEED_KMH: z.coerce.number().positive().default(25),
   SSE_HEARTBEAT_INTERVAL_MS: z.coerce.number().int().positive().default(15000),
   SSE_TICKET_TTL_SECONDS: z.coerce.number().int().positive().default(60),
+  SOCKET_ALLOWED_ORIGINS: z.string().optional(),
 });
 
 const parsed = envSchema.safeParse(process.env);
@@ -47,8 +48,22 @@ if (config.NODE_ENV === 'production') {
     console.error('FATAL: Production requires a strong JWT_SECRET (>= 32 characters, not the development fallback).');
     process.exit(1);
   }
-} else if (!config.JWT_SECRET) {
-  config.JWT_SECRET = DEV_FALLBACK_JWT_SECRET;
+  if (!config.SOCKET_ALLOWED_ORIGINS || config.SOCKET_ALLOWED_ORIGINS.trim() === '' || config.SOCKET_ALLOWED_ORIGINS.includes('*')) {
+    console.error('FATAL: Production requires explicit SOCKET_ALLOWED_ORIGINS (no wildcard *).');
+    process.exit(1);
+  }
+} else {
+  if (!config.JWT_SECRET) {
+    config.JWT_SECRET = DEV_FALLBACK_JWT_SECRET;
+  }
+  if (!config.SOCKET_ALLOWED_ORIGINS) {
+    config.SOCKET_ALLOWED_ORIGINS = 'http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173';
+  }
 }
+
+config.SOCKET_ALLOWED_ORIGINS_LIST = config.SOCKET_ALLOWED_ORIGINS
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
 
 module.exports = config;
