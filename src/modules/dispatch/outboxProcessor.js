@@ -154,8 +154,8 @@ async function recoverDispatchState(options = {}) {
     }
   }
 
-  // Also check EXPIRED offers that WERE marked scheduled, in case their BullMQ job terminally failed
-  const maybeFailedNext = await Offer.find({
+  // Also check EXPIRED offers that WERE marked scheduled, in case their BullMQ job terminally failed or completed without dispatching
+  const maybeFailedOrIncompleteNext = await Offer.find({
     status: 'EXPIRED',
     nextDispatchScheduledAt: { $ne: null },
   })
@@ -163,14 +163,14 @@ async function recoverDispatchState(options = {}) {
     .limit(50)
     .lean();
 
-  for (const offer of maybeFailedNext) {
+  for (const offer of maybeFailedOrIncompleteNext) {
     const baseJobId = `dispatch-${offer.orderId}-attempt-${offer.attemptNumber + 1}`;
     const gen = offer.nextDispatchGeneration || 0;
     const jobId = gen === 0 ? baseJobId : `${baseJobId}-gen-${gen}`;
     const existing = await queue.getJob(jobId);
     if (existing) {
       const state = await existing.getState();
-      if (state === 'failed') {
+      if (state === 'failed' || state === 'completed') {
         const res = await dispatchService.scheduleNextDispatchJob(offer, { ...options, queue });
         if (res.scheduled) {
           summary.recoveredNextDispatches += 1;

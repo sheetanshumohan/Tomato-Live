@@ -50,9 +50,22 @@ async function publishOfferNotification(offer) {
 }
 
 /**
- * Ensures a BullMQ job is genuinely queued/active. If an existing job with the
- * deterministic ID is in a terminal state (e.g. 'failed'), it retires the old job
- * and schedules a fresh generation job, returning { scheduled: true, jobId, generation }.
+ * Checks whether any active/waiting/delayed/prioritized dispatch-order job
+ * currently exists in BullMQ for the given orderId.
+ */
+async function hasActiveDispatchJobForOrder(queue, orderId) {
+  const activeJobs = await queue.getJobs(['waiting', 'delayed', 'active', 'prioritized']);
+  return activeJobs.some(
+    (j) => j && j.name === 'dispatch-order' && j.data && j.data.orderId === orderId
+  );
+}
+
+/**
+ * Ensures a BullMQ job is genuinely queued/active.
+ * - Active/waiting/delayed/prioritized jobs are kept without duplication.
+ * - Terminal 'failed' jobs are retired and replaced with a fresh generation.
+ * - Terminal 'completed' jobs are ONLY accepted if `verifyCompleted()` returns true;
+ *   otherwise the completed job is retired and a fresh generation is scheduled.
  */
 async function ensureBullMQJobScheduled({
   queue,
@@ -61,6 +74,8 @@ async function ensureBullMQJobScheduled({
   jobName,
   data,
   delay = 0,
+  verifyCompleted = null,
+  claimNextGeneration = null,
 }) {
   const currentJobId = generation === 0 ? baseJobId : `${baseJobId}-gen-${generation}`;
   const existingJob = await queue.getJob(currentJobId);
@@ -71,15 +86,39 @@ async function ensureBullMQJobScheduled({
       return { scheduled: true, jobId: currentJobId, generation, state: existingState };
     }
     if (existingState === 'completed') {
-      return { scheduled: true, jobId: currentJobId, generation, state: existingState };
+      if (!verifyCompleted || (await verifyCompleted())) {
+        return { scheduled: true, jobId: currentJobId, generation, state: existingState };
+      }
     }
-    // Terminal 'failed' (or unknown): retire safely and move to next generation
+
+    // Terminal 'failed' or stale 'completed': atomically claim next generation if provided
+    let targetGen = generation + 1;
+    if (claimNextGeneration) {
+      const claimedGen = await claimNextGeneration(generation);
+      if (claimedGen === null) {
+        // Another recovery poller already claimed and scheduled the next generation
+        return { scheduled: false, skipped: true, reason: 'ALREADY_RECOVERED_BY_PEER' };
+      }
+      targetGen = claimedGen;
+    }
+
     await existingJob.remove().catch(() => {});
+
+    const targetJobId = `${baseJobId}-gen-${targetGen}`;
+    const addedJob = await queue.add(jobName, data, {
+      delay,
+      jobId: targetJobId,
+    });
+    const confirmedJob = await queue.getJob(addedJob.id);
+    const confirmedState = confirmedJob ? await confirmedJob.getState() : null;
+
+    if (!confirmedState || confirmedState === 'failed') {
+      return { scheduled: false, jobId: targetJobId, generation: targetGen, state: confirmedState };
+    }
+    return { scheduled: true, jobId: targetJobId, generation: targetGen, state: confirmedState };
   }
 
-  const targetGen = existingJob ? generation + 1 : generation;
-  const targetJobId = targetGen === 0 ? baseJobId : `${baseJobId}-gen-${targetGen}`;
-
+  const targetJobId = generation === 0 ? baseJobId : `${baseJobId}-gen-${generation}`;
   const addedJob = await queue.add(jobName, data, {
     delay,
     jobId: targetJobId,
@@ -89,37 +128,68 @@ async function ensureBullMQJobScheduled({
   const confirmedState = confirmedJob ? await confirmedJob.getState() : null;
 
   if (!confirmedState || confirmedState === 'failed') {
-    return { scheduled: false, jobId: targetJobId, generation: targetGen, state: confirmedState };
+    return { scheduled: false, jobId: targetJobId, generation, state: confirmedState };
   }
 
-  return { scheduled: true, jobId: targetJobId, generation: targetGen, state: confirmedState };
+  return { scheduled: true, jobId: targetJobId, generation, state: confirmedState };
 }
 
 async function scheduleOfferExpiryJob(offer, options = {}) {
   const queue = options.queue || getDispatchQueue();
-  const delay = Math.max(0, new Date(offer.expiresAt).getTime() - Date.now());
-  const generation = offer.expiryJobGeneration || 0;
+  const freshOffer = await Offer.findOne({ offerId: offer.offerId }).lean();
+
+  // Only PENDING offers need an expiration job
+  if (!freshOffer || freshOffer.status !== 'PENDING') {
+    return {
+      scheduled: false,
+      skipped: true,
+      reason: freshOffer ? `OFFER_${freshOffer.status}` : 'OFFER_NOT_FOUND',
+    };
+  }
+
+  const delay = Math.max(0, new Date(freshOffer.expiresAt).getTime() - Date.now());
+  const generation = freshOffer.expiryJobGeneration || 0;
 
   const result = await ensureBullMQJobScheduled({
     queue,
-    baseJobId: `expire-${offer.offerId}`,
+    baseJobId: `expire-${freshOffer.offerId}`,
     generation,
     jobName: 'expire-offer',
     data: {
-      offerId: offer.offerId,
-      orderId: offer.orderId,
-      riderId: offer.riderId,
+      offerId: freshOffer.offerId,
+      orderId: freshOffer.orderId,
+      riderId: freshOffer.riderId,
       offerExpiryMs: options.offerExpiryMs,
       searchRadiusKm: options.searchRadiusKm,
       retryDelayMs: options.retryDelayMs,
       maxRetryDelayMs: options.maxRetryDelayMs,
     },
     delay,
+    verifyCompleted: async () => {
+      const latest = await Offer.findOne({ offerId: freshOffer.offerId }).lean();
+      // Completed expiry job is only valid if the offer is no longer PENDING
+      return !latest || latest.status !== 'PENDING';
+    },
+    claimNextGeneration: async (expectedGen) => {
+      const claimed = await Offer.findOneAndUpdate(
+        {
+          offerId: freshOffer.offerId,
+          status: 'PENDING',
+          expiryJobGeneration: expectedGen,
+        },
+        {
+          $set: { expiryJobScheduledAt: null },
+          $inc: { expiryJobGeneration: 1 },
+        },
+        { new: true }
+      );
+      return claimed ? claimed.expiryJobGeneration : null;
+    },
   });
 
   if (result.scheduled) {
     await Offer.updateOne(
-      { offerId: offer.offerId },
+      { offerId: freshOffer.offerId, status: 'PENDING' },
       {
         $set: {
           expiryJobScheduledAt: new Date(),
@@ -134,26 +204,94 @@ async function scheduleOfferExpiryJob(offer, options = {}) {
 
 async function scheduleNextDispatchJob(expiredOffer, options = {}) {
   const queue = options.queue || getDispatchQueue();
-  const generation = expiredOffer.nextDispatchGeneration || 0;
+  const freshOffer = await Offer.findOne({ offerId: expiredOffer.offerId }).lean();
+
+  if (!freshOffer || freshOffer.status !== 'EXPIRED') {
+    return {
+      scheduled: false,
+      skipped: true,
+      reason: freshOffer ? `OFFER_${freshOffer.status}` : 'OFFER_NOT_FOUND',
+    };
+  }
+
+  const order = await Order.findOne({ id: freshOffer.orderId }).lean();
+  if (!order || order.status !== 'READY' || order.assignedRiderId !== null) {
+    await Offer.updateOne(
+      { offerId: freshOffer.offerId, nextDispatchScheduledAt: null },
+      { $set: { nextDispatchScheduledAt: new Date() } }
+    );
+    return { scheduled: false, skipped: true, reason: 'ORDER_NOT_ELIGIBLE' };
+  }
+
+  const pendingOffer = await Offer.findOne({
+    orderId: freshOffer.orderId,
+    status: 'PENDING',
+  }).lean();
+  if (pendingOffer) {
+    await Offer.updateOne(
+      { offerId: freshOffer.offerId, nextDispatchScheduledAt: null },
+      { $set: { nextDispatchScheduledAt: new Date() } }
+    );
+    return { scheduled: false, skipped: true, reason: 'PENDING_OFFER_EXISTS' };
+  }
+
+  if (await hasActiveDispatchJobForOrder(queue, freshOffer.orderId)) {
+    await Offer.updateOne(
+      { offerId: freshOffer.offerId, nextDispatchScheduledAt: null },
+      { $set: { nextDispatchScheduledAt: new Date() } }
+    );
+    return { scheduled: false, skipped: true, reason: 'ACTIVE_DISPATCH_EXISTS' };
+  }
+
+  const generation = freshOffer.nextDispatchGeneration || 0;
 
   const result = await ensureBullMQJobScheduled({
     queue,
-    baseJobId: `dispatch-${expiredOffer.orderId}-attempt-${expiredOffer.attemptNumber + 1}`,
+    baseJobId: `dispatch-${freshOffer.orderId}-attempt-${freshOffer.attemptNumber + 1}`,
     generation,
     jobName: 'dispatch-order',
     data: {
-      orderId: expiredOffer.orderId,
+      orderId: freshOffer.orderId,
       offerExpiryMs: options.offerExpiryMs,
       searchRadiusKm: options.searchRadiusKm,
       retryDelayMs: options.retryDelayMs,
       maxRetryDelayMs: options.maxRetryDelayMs,
     },
     delay: 0,
+    verifyCompleted: async () => {
+      const latestOrder = await Order.findOne({ id: freshOffer.orderId }).lean();
+      if (!latestOrder || latestOrder.status !== 'READY' || latestOrder.assignedRiderId !== null) {
+        return true;
+      }
+      const latestPending = await Offer.findOne({
+        orderId: freshOffer.orderId,
+        status: 'PENDING',
+      }).lean();
+      if (latestPending) {
+        return true;
+      }
+      return hasActiveDispatchJobForOrder(queue, freshOffer.orderId);
+    },
+    claimNextGeneration: async (expectedGen) => {
+      const claimed = await Offer.findOneAndUpdate(
+        {
+          offerId: freshOffer.offerId,
+          status: 'EXPIRED',
+          nextDispatchGeneration: expectedGen,
+        },
+        {
+          $set: { nextDispatchScheduledAt: null },
+          $inc: { nextDispatchGeneration: 1 },
+        },
+        { new: true }
+      );
+      return claimed ? claimed.nextDispatchGeneration : null;
+    },
   });
 
   if (result.scheduled) {
     await Offer.updateOne(
-      { offerId: expiredOffer.offerId },
+      { offerId: freshOffer.offerId },
       {
         $set: {
           nextDispatchScheduledAt: new Date(),
