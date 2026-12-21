@@ -21,6 +21,10 @@ const outboxEventSchema = new mongoose.Schema(
       type: String,
       required: true,
     },
+    dedupeKey: {
+      type: String,
+      default: 'default',
+    },
     payload: {
       type: mongoose.Schema.Types.Mixed,
       required: true,
@@ -53,7 +57,7 @@ const outboxEventSchema = new mongoose.Schema(
   }
 );
 
-outboxEventSchema.index({ eventType: 1, aggregateId: 1 }, { unique: true });
+outboxEventSchema.index({ eventType: 1, aggregateId: 1, dedupeKey: 1 }, { unique: true });
 outboxEventSchema.index({ status: 1, leaseExpiresAt: 1, createdAt: 1 });
 
 const OutboxEvent = mongoose.model('OutboxEvent', outboxEventSchema);

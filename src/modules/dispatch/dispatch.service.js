@@ -4,6 +4,7 @@ const { getRedisClient } = require('../../config/redis');
 const { Order } = require('../../models/Order');
 const { User } = require('../../models/User');
 const { Offer } = require('../../models/Offer');
+const { OutboxEvent } = require('../../models/OutboxEvent');
 const { AppError } = require('../../middleware/errorHandler');
 const { findNearbyOnlineRiders } = require('../riders/riders.service');
 const { getDispatchQueue } = require('./dispatch.queue');
@@ -547,21 +548,49 @@ async function acceptOffer(riderId, offerId) {
         throw new AppError('Rider capacity reservation missing', 409, 'CAPACITY_RESERVATION_ERROR');
       }
 
+      const [assignedOutbox] = await OutboxEvent.create(
+        [
+          {
+            eventType: 'RIDER_ASSIGNED',
+            aggregateType: 'Order',
+            aggregateId: assignedOrder.id,
+            dedupeKey: `v${assignedOrder.version}`,
+            payload: {
+              type: 'RIDER_ASSIGNED',
+              order_id: assignedOrder.id,
+              status: assignedOrder.status,
+              assigned_rider_id: assignedOrder.assignedRiderId,
+              version: assignedOrder.version,
+              timestamp: new Date().toISOString(),
+            },
+            status: 'PENDING',
+          },
+        ],
+        { session }
+      );
+
       result = {
         offer: acceptedOffer.toJSON(),
         order: assignedOrder.toJSON(),
+        outboxEvent: assignedOutbox.toObject(),
       };
     });
 
-    if (result && result.order) {
+    if (result && result.order && result.outboxEvent) {
       const eta = await etaService.calculateOrderEta(result.order);
-      await trackingService.publishTrackingEvent(result.order.id, {
-        type: 'RIDER_ASSIGNED',
-        order_id: result.order.id,
-        status: result.order.status,
-        assigned_rider_id: result.order.assignedRiderId,
-        eta,
-      });
+      const payload = { ...result.outboxEvent.payload, eta };
+      try {
+        await trackingService.publishTrackingEvent(result.order.id, payload, {
+          throwOnError: true,
+        });
+        await OutboxEvent.updateOne(
+          { id: result.outboxEvent.id, status: 'PENDING' },
+          { $set: { status: 'PROCESSED', processedAt: new Date() } }
+        );
+      } catch {
+        // Leave PENDING for outboxProcessor retry
+      }
+      delete result.outboxEvent;
     }
 
     return result;

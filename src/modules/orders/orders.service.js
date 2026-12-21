@@ -306,6 +306,7 @@ async function getOrderById(orderId, user) {
 async function updateOrderStatus(orderId, nextStatus, reason, user) {
   const session = await mongoose.startSession();
   let updatedOrderJson = null;
+  let statusOutboxEvent = null;
 
   try {
     await session.withTransaction(async () => {
@@ -362,6 +363,7 @@ async function updateOrderStatus(orderId, nextStatus, reason, user) {
               eventType: 'ORDER_READY',
               aggregateType: 'Order',
               aggregateId: updatedOrder.id,
+              dedupeKey: 'ORDER_READY',
               payload: {
                 orderId: updatedOrder.id,
                 restaurantId: updatedOrder.restaurantId,
@@ -374,6 +376,28 @@ async function updateOrderStatus(orderId, nextStatus, reason, user) {
           { session }
         );
       }
+
+      const [statusEv] = await OutboxEvent.create(
+        [
+          {
+            eventType: 'ORDER_STATUS_UPDATED',
+            aggregateType: 'Order',
+            aggregateId: updatedOrder.id,
+            dedupeKey: `v${updatedOrder.version}`,
+            payload: {
+              type: 'ORDER_STATUS_UPDATED',
+              order_id: updatedOrder.id,
+              status: updatedOrder.status,
+              assigned_rider_id: updatedOrder.assignedRiderId,
+              version: updatedOrder.version,
+              timestamp: new Date().toISOString(),
+            },
+            status: 'PENDING',
+          },
+        ],
+        { session }
+      );
+      statusOutboxEvent = statusEv;
 
       if (nextStatus === 'CANCELLED') {
         const cancelledOffer = await Offer.findOneAndUpdate(
@@ -415,13 +439,22 @@ async function updateOrderStatus(orderId, nextStatus, reason, user) {
       updatedOrderJson = updatedOrder.toJSON();
     });
 
-    // Publish status update ONLY after the MongoDB transaction commits
-    await trackingService.publishTrackingEvent(updatedOrderJson.id, {
-      type: 'ORDER_STATUS_UPDATED',
-      order_id: updatedOrderJson.id,
-      status: updatedOrderJson.status,
-      assigned_rider_id: updatedOrderJson.assignedRiderId,
-    });
+    // Publish durable status update after commit; if Redis fails, outbox remains PENDING for background retry
+    if (statusOutboxEvent) {
+      try {
+        await trackingService.publishTrackingEvent(
+          updatedOrderJson.id,
+          statusOutboxEvent.payload,
+          { throwOnError: true }
+        );
+        await OutboxEvent.updateOne(
+          { id: statusOutboxEvent.id, status: 'PENDING' },
+          { $set: { status: 'PROCESSED', processedAt: new Date() } }
+        );
+      } catch {
+        // Leave PENDING for outboxProcessor retry
+      }
+    }
 
     return updatedOrderJson;
   } finally {

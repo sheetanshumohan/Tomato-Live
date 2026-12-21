@@ -5,6 +5,7 @@ const { Order } = require('../../models/Order');
 const { Offer } = require('../../models/Offer');
 const { getDispatchQueue } = require('./dispatch.queue');
 const dispatchService = require('./dispatch.service');
+const trackingService = require('../tracking/tracking.service');
 
 async function claimNextOutboxEvent({ workerId, leaseMs = env.OUTBOX_LEASE_MS } = {}) {
   const now = new Date();
@@ -266,6 +267,57 @@ async function reconcileOrphanReadyOrders(options = {}) {
   return { reconciled };
 }
 
+async function processTrackingOutboxOnce(options = {}) {
+  const workerId = options.workerId || `tracking-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
+  const leaseMs = options.leaseMs ?? env.OUTBOX_LEASE_MS;
+  const maxBatch = options.maxBatch ?? 50;
+  let processedCount = 0;
+
+  for (let i = 0; i < maxBatch; i += 1) {
+    const now = new Date();
+    const leaseUntil = new Date(now.getTime() + leaseMs);
+    const event = await OutboxEvent.findOneAndUpdate(
+      {
+        eventType: { $in: ['ORDER_STATUS_UPDATED', 'RIDER_ASSIGNED'] },
+        $or: [
+          { status: 'PENDING' },
+          { status: 'PROCESSING', leaseExpiresAt: { $lte: now } },
+        ],
+      },
+      {
+        $set: {
+          status: 'PROCESSING',
+          leaseExpiresAt: leaseUntil,
+          lockedBy: workerId,
+        },
+        $inc: { attempts: 1 },
+      },
+      { sort: { createdAt: 1 }, new: true }
+    );
+
+    if (!event) break;
+
+    try {
+      await trackingService.publishTrackingEvent(event.aggregateId, event.payload, {
+        throwOnError: true,
+      });
+      await OutboxEvent.updateOne(
+        { id: event.id, status: 'PROCESSING', lockedBy: workerId },
+        { $set: { status: 'PROCESSED', processedAt: new Date(), leaseExpiresAt: null } }
+      );
+      processedCount += 1;
+    } catch {
+      await OutboxEvent.updateOne(
+        { id: event.id, status: 'PROCESSING', lockedBy: workerId },
+        { $set: { status: 'PENDING', leaseExpiresAt: null } }
+      );
+      break;
+    }
+  }
+
+  return processedCount;
+}
+
 function startOutboxPoller(options = {}) {
   const intervalMs = options.intervalMs ?? env.OUTBOX_POLL_INTERVAL_MS;
   const workerId = options.workerId || `poller-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
@@ -277,6 +329,7 @@ function startOutboxPoller(options = {}) {
     running = true;
     try {
       await processOutboxOnce({ ...options, workerId });
+      await processTrackingOutboxOnce({ ...options, workerId });
       await recoverDispatchState(options);
       await reconcileOrphanReadyOrders(options);
     } catch (err) {
@@ -299,6 +352,7 @@ function startOutboxPoller(options = {}) {
 module.exports = {
   claimNextOutboxEvent,
   processOutboxOnce,
+  processTrackingOutboxOnce,
   recoverDispatchState,
   reconcileOrphanReadyOrders,
   startOutboxPoller,

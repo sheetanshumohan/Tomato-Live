@@ -6,6 +6,7 @@ const { AppError } = require('../../middleware/errorHandler');
 const etaService = require('./eta.service');
 
 const TRACKING_CHANNEL_PREFIX = 'tracking:order:';
+const RIDER_OFFER_CHANNEL_PREFIX = 'rider:offers:';
 const SSE_TICKET_PREFIX = 'sse:ticket:';
 
 let subscriberClient = null;
@@ -13,6 +14,10 @@ const channelListeners = new Map();
 
 function getOrderTrackingChannel(orderId) {
   return `${TRACKING_CHANNEL_PREFIX}${orderId}`;
+}
+
+function getRiderOfferChannel(riderId) {
+  return `${RIDER_OFFER_CHANNEL_PREFIX}${riderId}`;
 }
 
 function getSubscriberClient() {
@@ -43,7 +48,7 @@ function getSubscriberClient() {
   return subscriberClient;
 }
 
-async function publishTrackingEvent(orderId, eventPayload) {
+async function publishTrackingEvent(orderId, eventPayload, options = {}) {
   try {
     const redis = getRedisClient();
     const channel = getOrderTrackingChannel(orderId);
@@ -54,6 +59,9 @@ async function publishTrackingEvent(orderId, eventPayload) {
     };
     return await redis.publish(channel, JSON.stringify(payload));
   } catch (err) {
+    if (options.throwOnError) {
+      throw err;
+    }
     if (env.NODE_ENV !== 'test') {
       console.error('[Tracking] Publish error:', err.message);
     }
@@ -61,8 +69,7 @@ async function publishTrackingEvent(orderId, eventPayload) {
   }
 }
 
-async function subscribeToOrderTracking(orderId, listener) {
-  const channel = getOrderTrackingChannel(orderId);
+async function subscribeToChannel(channel, listener) {
   const sub = getSubscriberClient();
 
   let listeners = channelListeners.get(channel);
@@ -97,6 +104,14 @@ async function subscribeToOrderTracking(orderId, listener) {
   };
 }
 
+async function subscribeToOrderTracking(orderId, listener) {
+  return subscribeToChannel(getOrderTrackingChannel(orderId), listener);
+}
+
+async function subscribeToRiderOffers(riderId, listener) {
+  return subscribeToChannel(getRiderOfferChannel(riderId), listener);
+}
+
 async function closeTrackingSubscriber() {
   channelListeners.clear();
   if (subscriberClient) {
@@ -113,13 +128,17 @@ function assertTrackingAccess(order, user) {
   throw new AppError('You do not have permission to track this order', 403, 'FORBIDDEN');
 }
 
-async function getInitialTrackingSnapshot(orderId, user) {
+async function assertOrderTrackingAccess(orderId, user) {
   const order = await Order.findOne({ id: orderId }).lean();
   if (!order) {
     throw new AppError('Order not found', 404, 'ORDER_NOT_FOUND');
   }
-
   assertTrackingAccess(order, user);
+  return order;
+}
+
+async function getInitialTrackingSnapshot(orderId, user) {
+  const order = await assertOrderTrackingAccess(orderId, user);
 
   const riderLoc = order.assignedRiderId
     ? await etaService.getRiderCurrentLocation(order.assignedRiderId)
@@ -138,39 +157,60 @@ async function getInitialTrackingSnapshot(orderId, user) {
   };
 }
 
-async function createSseTicket(user) {
+async function createSseTicket(user, orderId) {
   const ticket = crypto.randomUUID();
   const redis = getRedisClient();
   await redis.set(
     `${SSE_TICKET_PREFIX}${ticket}`,
-    JSON.stringify({ id: user.id, role: user.role, email: user.email }),
+    JSON.stringify({ id: user.id, role: user.role, email: user.email, orderId }),
     'EX',
     env.SSE_TICKET_TTL_SECONDS
   );
   return ticket;
 }
 
-async function consumeSseTicket(ticket) {
+async function consumeSseTicket(ticket, expectedOrderId) {
   if (!ticket) return null;
   const redis = getRedisClient();
   const key = `${SSE_TICKET_PREFIX}${ticket}`;
   const raw = await redis.getdel(key);
   if (!raw) return null;
   try {
-    return JSON.parse(raw);
-  } catch {
+    const parsed = JSON.parse(raw);
+    if (expectedOrderId && parsed.orderId !== expectedOrderId) {
+      throw new AppError('SSE ticket is not valid for this order', 403, 'FORBIDDEN');
+    }
+    return parsed;
+  } catch (err) {
+    if (err instanceof AppError) throw err;
     return null;
   }
 }
 
 module.exports = {
   getOrderTrackingChannel,
+  getRiderOfferChannel,
   publishTrackingEvent,
   subscribeToOrderTracking,
+  subscribeToRiderOffers,
   closeTrackingSubscriber,
   assertTrackingAccess,
+  assertOrderTrackingAccess,
   getInitialTrackingSnapshot,
   createSseTicket,
   consumeSseTicket,
-  getActiveSubscriptionCount: () => channelListeners.size,
+  getActiveSubscriptionCount: () => {
+    let count = 0;
+    for (const ch of channelListeners.keys()) {
+      if (ch.startsWith(TRACKING_CHANNEL_PREFIX)) count += 1;
+    }
+    return count;
+  },
+  getActiveRiderOfferSubscriptionCount: () => {
+    let count = 0;
+    for (const ch of channelListeners.keys()) {
+      if (ch.startsWith(RIDER_OFFER_CHANNEL_PREFIX)) count += 1;
+    }
+    return count;
+  },
 };

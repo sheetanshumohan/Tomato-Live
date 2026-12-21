@@ -356,7 +356,10 @@ describe('Phase 2.2 — Idempotency Fencing, Terminal-Job Recovery & Capacity In
     const orderId = await createReadyOrder({ customer, restaurant, key: 'orphan-rec-1' });
 
     // Mark outbox PROCESSED and simulate initial dispatch-<orderId> job permanently failed
-    await OutboxEvent.updateOne({ aggregateId: orderId }, { $set: { status: 'PROCESSED' } });
+    await OutboxEvent.updateOne(
+      { aggregateId: orderId, eventType: 'ORDER_READY' },
+      { $set: { status: 'PROCESSED' } }
+    );
 
     const queue = getDispatchQueue();
     const failConn = createRedisClient();
@@ -413,7 +416,10 @@ describe('Phase 2.2 — Idempotency Fencing, Terminal-Job Recovery & Capacity In
   it('8. parallel reconcilers do not create duplicate active dispatch work', async () => {
     const { restaurant, customer } = await setupScenario({ riders: 1 });
     const orderId = await createReadyOrder({ customer, restaurant, key: 'orphan-par-1' });
-    await OutboxEvent.updateOne({ aggregateId: orderId }, { $set: { status: 'PROCESSED' } });
+    await OutboxEvent.updateOne(
+      { aggregateId: orderId, eventType: 'ORDER_READY' },
+      { $set: { status: 'PROCESSED' } }
+    );
 
     const results = await Promise.all([
       reconcileOrphanReadyOrders(),

@@ -5,25 +5,84 @@ const trackingService = require('./tracking.service');
 
 let ioInstance = null;
 const roomUnsubscribers = new Map();
+const roomPending = new Map();
+
+const riderOfferUnsubscribers = new Map();
+const riderOfferPending = new Map();
 
 async function ensureRoomRedisSubscription(orderId) {
   if (roomUnsubscribers.has(orderId)) return;
+  if (roomPending.has(orderId)) {
+    await roomPending.get(orderId);
+    return;
+  }
 
-  const unsubscribe = await trackingService.subscribeToOrderTracking(orderId, (event) => {
-    if (ioInstance) {
-      ioInstance.to(`order:${orderId}`).emit('order:tracking', event);
-    }
-  });
-  roomUnsubscribers.set(orderId, unsubscribe);
+  const promise = (async () => {
+    const unsubscribe = await trackingService.subscribeToOrderTracking(orderId, (event) => {
+      if (ioInstance) {
+        ioInstance.to(`order:${orderId}`).emit('order:tracking', event);
+      }
+    });
+    roomUnsubscribers.set(orderId, unsubscribe);
+  })();
+
+  roomPending.set(orderId, promise);
+  try {
+    await promise;
+  } finally {
+    roomPending.delete(orderId);
+  }
 }
 
 async function cleanupRoomRedisSubscriptionIfEmpty(orderId) {
   if (!ioInstance) return;
+  if (roomPending.has(orderId)) {
+    await roomPending.get(orderId).catch(() => {});
+  }
   const room = ioInstance.sockets.adapter.rooms.get(`order:${orderId}`);
   if (!room || room.size === 0) {
     const unsub = roomUnsubscribers.get(orderId);
     if (unsub) {
       roomUnsubscribers.delete(orderId);
+      await unsub();
+    }
+  }
+}
+
+async function ensureRiderOfferSubscription(riderId) {
+  if (riderOfferUnsubscribers.has(riderId)) return;
+  if (riderOfferPending.has(riderId)) {
+    await riderOfferPending.get(riderId);
+    return;
+  }
+
+  const promise = (async () => {
+    const unsubscribe = await trackingService.subscribeToRiderOffers(riderId, (event) => {
+      if (ioInstance) {
+        ioInstance.to(`rider:${riderId}`).emit('offer:created', event);
+      }
+    });
+    riderOfferUnsubscribers.set(riderId, unsubscribe);
+  })();
+
+  riderOfferPending.set(riderId, promise);
+  try {
+    await promise;
+  } finally {
+    riderOfferPending.delete(riderId);
+  }
+}
+
+async function cleanupRiderOfferSubscriptionIfEmpty(riderId) {
+  if (!ioInstance) return;
+  if (riderOfferPending.has(riderId)) {
+    await riderOfferPending.get(riderId).catch(() => {});
+  }
+  const room = ioInstance.sockets.adapter.rooms.get(`rider:${riderId}`);
+  if (!room || room.size === 0) {
+    const unsub = riderOfferUnsubscribers.get(riderId);
+    if (unsub) {
+      riderOfferUnsubscribers.delete(riderId);
       await unsub();
     }
   }
@@ -39,7 +98,6 @@ function initSocketIO(httpServer) {
 
   ioInstance = io;
 
-  // JWT authentication middleware for every Socket.IO handshake
   io.use((socket, next) => {
     try {
       let token = socket.handshake.auth && socket.handshake.auth.token;
@@ -69,8 +127,8 @@ function initSocketIO(httpServer) {
   io.on('connection', (socket) => {
     const subscribedOrders = new Set();
 
-    // Register event listeners synchronously before any async work so early emits are never missed
     socket.on('order:subscribe', async (payload, ack) => {
+      let initUnsubscribe = null;
       try {
         const orderId = payload && typeof payload.orderId === 'string' ? payload.orderId.trim() : '';
         if (!orderId) {
@@ -80,14 +138,42 @@ function initSocketIO(httpServer) {
           return;
         }
 
+        // 1. Verify permission before subscribing to Redis
+        await trackingService.assertOrderTrackingAccess(orderId, socket.user);
+
+        // 2. Establish temporary buffered Redis subscription BEFORE snapshot retrieval
+        const buffer = [];
+        initUnsubscribe = await trackingService.subscribeToOrderTracking(orderId, (event) => {
+          buffer.push(event);
+        });
+
+        if (socket.disconnected) {
+          return;
+        }
+
+        // 3. Retrieve snapshot while incoming events are safely buffered
         const snapshot = await trackingService.getInitialTrackingSnapshot(orderId, socket.user);
+
+        if (socket.disconnected) {
+          return;
+        }
+
+        // 4. Join room & ensure shared room subscription before releasing init buffer
         await ensureRoomRedisSubscription(orderId);
         socket.join(`order:${orderId}`);
         subscribedOrders.add(orderId);
 
+        // 5. Detach init buffer listener, emit snapshot first, then flush buffered events
+        await initUnsubscribe();
+        initUnsubscribe = null;
+
         socket.emit('order:snapshot', snapshot);
         if (typeof ack === 'function') {
           ack({ ok: true, snapshot });
+        }
+
+        for (const bufferedEvent of buffer) {
+          socket.emit('order:tracking', bufferedEvent);
         }
       } catch (err) {
         const errPayload = {
@@ -99,6 +185,10 @@ function initSocketIO(httpServer) {
         };
         if (typeof ack === 'function') ack(errPayload);
         else socket.emit('order:error', errPayload.error);
+      } finally {
+        if (initUnsubscribe) {
+          await initUnsubscribe().catch(() => {});
+        }
       }
     });
 
@@ -117,14 +207,36 @@ function initSocketIO(httpServer) {
         await cleanupRoomRedisSubscriptionIfEmpty(orderId);
       }
       subscribedOrders.clear();
+
+      if (socket.user.role === 'rider') {
+        await cleanupRiderOfferSubscriptionIfEmpty(socket.user.id);
+      }
     });
 
-    // Rider reconnect synchronization: send authoritative outstanding PENDING offers
+    // Rider live offer bridge + reconnect synchronization
     if (socket.user.role === 'rider') {
-      socket.join(`rider:${socket.user.id}`);
-      getOutstandingOffersForSync(socket.user.id)
-        .then((offers) => socket.emit('offers:sync', { offers }))
-        .catch(() => socket.emit('offers:sync', { offers: [] }));
+      const riderId = socket.user.id;
+      socket.join(`rider:${riderId}`);
+
+      ensureRiderOfferSubscription(riderId)
+        .then(async () => {
+          if (socket.disconnected) {
+            await cleanupRiderOfferSubscriptionIfEmpty(riderId);
+          }
+        })
+        .catch(() => {});
+
+      getOutstandingOffersForSync(riderId)
+        .then((offers) => {
+          if (!socket.disconnected) {
+            socket.emit('offers:sync', { offers });
+          }
+        })
+        .catch(() => {
+          if (!socket.disconnected) {
+            socket.emit('offers:sync', { offers: [] });
+          }
+        });
     }
   });
 
@@ -136,6 +248,14 @@ async function closeSocketIO() {
     await unsub();
   }
   roomUnsubscribers.clear();
+  roomPending.clear();
+
+  for (const unsub of riderOfferUnsubscribers.values()) {
+    await unsub();
+  }
+  riderOfferUnsubscribers.clear();
+  riderOfferPending.clear();
+
   if (ioInstance) {
     await new Promise((resolve) => ioInstance.close(resolve));
     ioInstance = null;

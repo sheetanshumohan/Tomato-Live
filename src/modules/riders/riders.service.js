@@ -26,7 +26,23 @@ async function updateRiderLocation(riderId, { lat, lng }, user, options = {}) {
   const pipeline = redis.pipeline();
   pipeline.geoadd(RIDERS_GEO_KEY, lng, lat, riderId);
   pipeline.set(heartbeatKey, String(Date.now()), 'EX', ttlSeconds);
-  await pipeline.exec();
+  const results = await pipeline.exec();
+
+  if (!results || results.length < 2) {
+    console.error('[Riders] Redis location pipeline returned incomplete results', { riderId, results });
+    throw new AppError('Failed to persist rider location', 503, 'REDIS_LOCATION_ERROR');
+  }
+
+  const [[geoErr], [hbErr, hbRes]] = results;
+  if (geoErr || hbErr || hbRes !== 'OK') {
+    console.error('[Riders] Redis location pipeline command failed', {
+      riderId,
+      geoError: geoErr ? geoErr.message : null,
+      heartbeatError: hbErr ? hbErr.message : null,
+      heartbeatResult: hbRes,
+    });
+    throw new AppError('Failed to persist rider location', 503, 'REDIS_LOCATION_ERROR');
+  }
 
   // Broadcast location + updated ETA only for this rider's active assigned orders
   const activeOrders = await Order.find({
