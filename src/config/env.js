@@ -16,7 +16,8 @@ const envSchema = z.object({
     .string()
     .optional()
     .transform((val) => val === 'true' || val === '1'),
-  WEBHOOK_SECRET: z.string().default('whsec_aiopen_r2_test'),
+  PAYMENT_WEBHOOK_SECRET: z.string().min(8).optional(),
+  PAYMENT_WEBHOOK_TOLERANCE_SECONDS: z.coerce.number().int().positive().default(300),
 
   // Phase 2: Location & Dispatch configuration
   DISPATCH_SEARCH_RADIUS_KM: z.coerce.number().positive().default(10),
@@ -54,12 +55,19 @@ if (config.NODE_ENV === 'production') {
     console.error('FATAL: Production requires explicit SOCKET_ALLOWED_ORIGINS (no wildcard *).');
     process.exit(1);
   }
+  if (!config.PAYMENT_WEBHOOK_SECRET || config.PAYMENT_WEBHOOK_SECRET.length < 16) {
+    console.error('FATAL: Production requires PAYMENT_WEBHOOK_SECRET.');
+    process.exit(1);
+  }
 } else {
   if (!config.JWT_SECRET) {
     config.JWT_SECRET = DEV_FALLBACK_JWT_SECRET;
   }
   if (!config.SOCKET_ALLOWED_ORIGINS) {
     config.SOCKET_ALLOWED_ORIGINS = 'http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173';
+  }
+  if (!config.PAYMENT_WEBHOOK_SECRET) {
+    config.PAYMENT_WEBHOOK_SECRET = 'dev_webhook_secret_for_local_testing';
   }
 }
 

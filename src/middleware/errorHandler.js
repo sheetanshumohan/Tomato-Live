@@ -30,6 +30,16 @@ function errorHandler(err, req, res, next) {
     return res.status(err.statusCode).json(body);
   }
 
+  // Express body-parser malformed JSON error
+  if (err && err instanceof SyntaxError && err.status === 400 && 'body' in err) {
+    return res.status(400).json({
+      error: {
+        code: 'INVALID_JSON',
+        message: 'Malformed JSON request body',
+      },
+    });
+  }
+
   // Mongoose duplicate key error
   if (err && err.code === 11000) {
     return res.status(409).json({
