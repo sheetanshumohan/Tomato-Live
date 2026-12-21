@@ -3,12 +3,14 @@ const { z } = require('zod');
 
 dotenv.config();
 
+const DEV_FALLBACK_JWT_SECRET = 'dev_jwt_secret_change_in_production';
+
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().positive().default(3000),
   MONGO_URI: z.string().min(1).default('mongodb://127.0.0.1:27018/tomato_live?replicaSet=rs0'),
   REDIS_URL: z.string().min(1).default('redis://127.0.0.1:6379'),
-  JWT_SECRET: z.string().min(8).default('dev_jwt_secret_change_in_production'),
+  JWT_SECRET: z.string().min(8).optional(),
   JWT_EXPIRES_IN: z.string().default('7d'),
   ENABLE_EVAL_ACTORS: z
     .string()
@@ -23,6 +25,7 @@ const envSchema = z.object({
   OUTBOX_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(500),
   OUTBOX_LEASE_MS: z.coerce.number().int().positive().default(10000),
   DISPATCH_RETRY_DELAY_MS: z.coerce.number().int().positive().default(3000),
+  DISPATCH_MAX_RETRY_DELAY_MS: z.coerce.number().int().positive().default(30000),
 });
 
 const parsed = envSchema.safeParse(process.env);
@@ -32,4 +35,15 @@ if (!parsed.success) {
   process.exit(1);
 }
 
-module.exports = parsed.data;
+const config = parsed.data;
+
+if (config.NODE_ENV === 'production') {
+  if (!config.JWT_SECRET || config.JWT_SECRET === DEV_FALLBACK_JWT_SECRET || config.JWT_SECRET.length < 32) {
+    console.error('FATAL: Production requires a strong JWT_SECRET (>= 32 characters, not the development fallback).');
+    process.exit(1);
+  }
+} else if (!config.JWT_SECRET) {
+  config.JWT_SECRET = DEV_FALLBACK_JWT_SECRET;
+}
+
+module.exports = config;

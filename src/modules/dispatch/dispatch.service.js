@@ -8,33 +8,91 @@ const { AppError } = require('../../middleware/errorHandler');
 const { findNearbyOnlineRiders } = require('../riders/riders.service');
 const { getDispatchQueue } = require('./dispatch.queue');
 
+function hasValidLocation(location) {
+  return (
+    location &&
+    typeof location.lat === 'number' &&
+    typeof location.lng === 'number' &&
+    Number.isFinite(location.lat) &&
+    Number.isFinite(location.lng) &&
+    location.lat >= -90 &&
+    location.lat <= 90 &&
+    location.lng >= -180 &&
+    location.lng <= 180
+  );
+}
+
 async function publishOfferNotification(offer) {
-  try {
-    const redis = getRedisClient();
-    await redis.publish(
-      `rider:offers:${offer.riderId}`,
-      JSON.stringify({
-        type: 'OFFER_CREATED',
-        offer_id: offer.offerId,
-        order_id: offer.orderId,
-        rider_id: offer.riderId,
-        expires_at: offer.expiresAt,
-      })
-    );
-  } catch (err) {
-    if (env.NODE_ENV !== 'test') {
-      console.error('[Dispatch] Failed to publish offer notification:', err.message);
+  const redis = getRedisClient();
+  await redis.publish(
+    `rider:offers:${offer.riderId}`,
+    JSON.stringify({
+      type: 'OFFER_CREATED',
+      offer_id: offer.offerId,
+      order_id: offer.orderId,
+      rider_id: offer.riderId,
+      expires_at: offer.expiresAt,
+    })
+  );
+  await Offer.updateOne(
+    { offerId: offer.offerId, notificationSentAt: null },
+    { $set: { notificationSentAt: new Date() } }
+  );
+}
+
+async function scheduleOfferExpiryJob(offer, options = {}) {
+  const queue = options.queue || getDispatchQueue();
+  const delay = Math.max(0, new Date(offer.expiresAt).getTime() - Date.now());
+  await queue.add(
+    'expire-offer',
+    {
+      offerId: offer.offerId,
+      orderId: offer.orderId,
+      riderId: offer.riderId,
+      offerExpiryMs: options.offerExpiryMs,
+      searchRadiusKm: options.searchRadiusKm,
+      retryDelayMs: options.retryDelayMs,
+      maxRetryDelayMs: options.maxRetryDelayMs,
+    },
+    {
+      delay,
+      jobId: `expire-${offer.offerId}`,
     }
-  }
+  );
+  await Offer.updateOne(
+    { offerId: offer.offerId, expiryJobScheduledAt: null },
+    { $set: { expiryJobScheduledAt: new Date() } }
+  );
+}
+
+async function scheduleNextDispatchJob(expiredOffer, options = {}) {
+  const queue = options.queue || getDispatchQueue();
+  await queue.add(
+    'dispatch-order',
+    {
+      orderId: expiredOffer.orderId,
+      offerExpiryMs: options.offerExpiryMs,
+      searchRadiusKm: options.searchRadiusKm,
+      retryDelayMs: options.retryDelayMs,
+      maxRetryDelayMs: options.maxRetryDelayMs,
+    },
+    {
+      jobId: `dispatch-${expiredOffer.orderId}-attempt-${expiredOffer.attemptNumber + 1}`,
+    }
+  );
+  await Offer.updateOne(
+    { offerId: expiredOffer.offerId, nextDispatchScheduledAt: null },
+    { $set: { nextDispatchScheduledAt: new Date() } }
+  );
 }
 
 async function dispatchOrder(orderId, options = {}) {
   const offerExpiryMs = options.offerExpiryMs ?? env.OFFER_EXPIRY_MS;
   const searchRadiusKm = options.searchRadiusKm ?? env.DISPATCH_SEARCH_RADIUS_KM;
   const retryDelayMs = options.retryDelayMs ?? env.DISPATCH_RETRY_DELAY_MS;
+  const maxRetryDelayMs = options.maxRetryDelayMs ?? env.DISPATCH_MAX_RETRY_DELAY_MS;
   const scheduleQueueJobs = options.scheduleQueueJobs !== false;
   const retryCount = options.retryCount ?? 0;
-  const maxRetries = options.maxRetries ?? 10;
 
   const order = await Order.findOne({ id: orderId }).lean();
   if (!order) {
@@ -44,16 +102,17 @@ async function dispatchOrder(orderId, options = {}) {
     return { dispatched: false, reason: 'ORDER_NOT_ELIGIBLE' };
   }
 
-  // Fast-path check for existing active PENDING offer
   const existingPending = await Offer.findOne({ orderId, status: 'PENDING' }).lean();
   if (existingPending) {
     return { dispatched: false, reason: 'PENDING_OFFER_EXISTS', offerId: existingPending.offerId };
   }
 
-  const restaurant = await User.findOne({ id: order.restaurantId }).lean();
-  const lng = restaurant?.location?.lng ?? 0;
-  const lat = restaurant?.location?.lat ?? 0;
+  const restaurant = await User.findOne({ id: order.restaurantId, role: 'restaurant' }).lean();
+  if (!restaurant || !hasValidLocation(restaurant.location)) {
+    return { dispatched: false, reason: 'INVALID_RESTAURANT_LOCATION' };
+  }
 
+  const { lat, lng } = restaurant.location;
   const nearbyOnline = await findNearbyOnlineRiders({ lng, lat, radiusKm: searchRadiusKm });
   const previouslyOfferedIds = new Set(await Offer.distinct('riderId', { orderId }));
 
@@ -64,7 +123,6 @@ async function dispatchOrder(orderId, options = {}) {
   let createdOffer = null;
 
   if (candidateIds.length > 0) {
-    // Filter by availability and capacity in MongoDB, then preserve Redis distance ordering
     const eligibleUsers = await User.find({
       id: { $in: candidateIds },
       role: 'rider',
@@ -83,18 +141,22 @@ async function dispatchOrder(orderId, options = {}) {
         let attemptOutcome = null;
 
         await session.withTransaction(async () => {
-          const freshOrder = await Order.findOne({
-            id: orderId,
-            status: 'READY',
-            assignedRiderId: null,
-          }).session(session);
+          // Conditional write to Order serializes dispatch against concurrent cancellation
+          const lockedOrder = await Order.findOneAndUpdate(
+            {
+              id: orderId,
+              status: 'READY',
+              assignedRiderId: null,
+            },
+            { $inc: { version: 1 } },
+            { new: true, session }
+          );
 
-          if (!freshOrder) {
+          if (!lockedOrder) {
             attemptOutcome = { dispatched: false, reason: 'ORDER_NOT_ELIGIBLE' };
             return;
           }
 
-          // Atomically reserve 1 capacity slot only if capacity remains
           const reservedRider = await User.findOneAndUpdate(
             {
               id: riderId,
@@ -109,7 +171,6 @@ async function dispatchOrder(orderId, options = {}) {
           );
 
           if (!reservedRider) {
-            // Rider became full concurrently; try next candidate
             return;
           }
 
@@ -140,7 +201,6 @@ async function dispatchOrder(orderId, options = {}) {
           break;
         }
       } catch (err) {
-        // Partial unique index violation means another worker already created a PENDING offer
         if (err && err.code === 11000) {
           return { dispatched: false, reason: 'CONCURRENT_PENDING_OFFER' };
         }
@@ -152,32 +212,33 @@ async function dispatchOrder(orderId, options = {}) {
   }
 
   if (createdOffer) {
-    await publishOfferNotification(createdOffer);
+    try {
+      await publishOfferNotification(createdOffer);
+    } catch (err) {
+      if (env.NODE_ENV !== 'test') {
+        console.error('[Dispatch] Notification failed (will be recovered):', err.message);
+      }
+    }
 
     if (scheduleQueueJobs) {
-      const queue = getDispatchQueue();
-      await queue.add(
-        'expire-offer',
-        {
-          offerId: createdOffer.offerId,
-          orderId: createdOffer.orderId,
-          riderId: createdOffer.riderId,
-          offerExpiryMs,
-          searchRadiusKm,
-          retryDelayMs,
-        },
-        {
-          delay: offerExpiryMs,
-          jobId: `expire-${createdOffer.offerId}`,
-        }
-      );
+      await scheduleOfferExpiryJob(createdOffer, {
+        offerExpiryMs,
+        searchRadiusKm,
+        retryDelayMs,
+        maxRetryDelayMs,
+      });
     }
 
     return { dispatched: true, offer: createdOffer };
   }
 
-  // No eligible rider available right now: controlled delayed retry
-  if (scheduleQueueJobs && retryCount < maxRetries) {
+  // Capped exponential retry so READY orders are never permanently abandoned
+  const nextDelay = Math.min(
+    retryDelayMs * Math.pow(2, Math.min(retryCount, 6)),
+    maxRetryDelayMs
+  );
+
+  if (scheduleQueueJobs) {
     const queue = getDispatchQueue();
     await queue.add(
       'dispatch-order',
@@ -187,15 +248,16 @@ async function dispatchOrder(orderId, options = {}) {
         offerExpiryMs,
         searchRadiusKm,
         retryDelayMs,
+        maxRetryDelayMs,
       },
       {
-        delay: retryDelayMs,
+        delay: nextDelay,
         jobId: `dispatch-retry-${orderId}-${retryCount + 1}`,
       }
     );
   }
 
-  return { dispatched: false, reason: 'NO_ELIGIBLE_RIDERS' };
+  return { dispatched: false, reason: 'NO_ELIGIBLE_RIDERS', retryDelayMs: nextDelay };
 }
 
 async function acceptOffer(riderId, offerId) {
@@ -214,7 +276,6 @@ async function acceptOffer(riderId, offerId) {
         throw new AppError('Offer does not belong to this rider', 403, 'FORBIDDEN');
       }
 
-      // Conditional atomic acceptance: succeeds ONLY if PENDING and not expired
       const acceptedOffer = await Offer.findOneAndUpdate(
         {
           offerId,
@@ -236,7 +297,6 @@ async function acceptOffer(riderId, offerId) {
         throw new AppError('Offer has expired', 409, 'OFFER_EXPIRED');
       }
 
-      // Atomically assign rider to order ONLY if READY and unassigned
       const assignedOrder = await Order.findOneAndUpdate(
         {
           id: acceptedOffer.orderId,
@@ -254,7 +314,6 @@ async function acceptOffer(riderId, offerId) {
         throw new AppError('Order is no longer available for assignment', 409, 'ORDER_NOT_ASSIGNABLE');
       }
 
-      // Convert reservedOrderCount -> activeOrderCount
       const updatedRider = await User.findOneAndUpdate(
         {
           id: riderId,
@@ -322,25 +381,17 @@ async function expireOffer(offerId, options = {}) {
   }
 
   if (scheduleQueueJobs) {
-    const queue = getDispatchQueue();
-    await queue.add(
-      'dispatch-order',
-      {
-        orderId: expiredOffer.orderId,
-        offerExpiryMs: options.offerExpiryMs,
-        searchRadiusKm: options.searchRadiusKm,
-        retryDelayMs: options.retryDelayMs,
-      },
-      {
-        jobId: `dispatch-${expiredOffer.orderId}-attempt-${expiredOffer.attemptNumber + 1}`,
-      }
-    );
+    await scheduleNextDispatchJob(expiredOffer, options);
   }
 
   return { expired: true, offer: expiredOffer.toJSON() };
 }
 
 module.exports = {
+  hasValidLocation,
+  publishOfferNotification,
+  scheduleOfferExpiryJob,
+  scheduleNextDispatchJob,
   dispatchOrder,
   acceptOffer,
   expireOffer,

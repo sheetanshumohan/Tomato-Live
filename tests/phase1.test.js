@@ -103,20 +103,31 @@ describe('Phase 1 — Tomato Live Backend Foundation', () => {
     expect(invalidRes.body.error.code).toBe('INVALID_TOKEN');
   });
 
-  it('4. enforces role-based access control', async () => {
-    const riderReg = await request(app).post('/api/auth/register').send({
-      name: 'Bob Rider',
-      email: 'bob.rider@example.com',
-      password: 'password123',
-      role: 'rider',
-      riderCapacity: 3,
+  it('4. enforces role-based access control and blocks public privilege escalation', async () => {
+    // Public registration must reject admin, rider, and restaurant roles
+    for (const forbiddenRole of ['admin', 'rider', 'restaurant']) {
+      const escRes = await request(app).post('/api/auth/register').send({
+        name: `Escalation ${forbiddenRole}`,
+        email: `esc_${forbiddenRole}@example.com`,
+        password: 'password123',
+        role: forbiddenRole,
+      });
+      expect(escRes.status).toBe(400);
+      expect(escRes.body.error.code).toBe('VALIDATION_ERROR');
+    }
+
+    const evalRes = await request(app).post('/api/eval/actors').send({
+      riders: 1,
+      restaurants: 0,
+      customers: 0,
+      rider_capacity: 3,
     });
-    expect(riderReg.status).toBe(201);
+    const rider = evalRes.body.riders[0];
 
     // Riders cannot create orders
     const res = await request(app)
       .post('/api/orders')
-      .set('Authorization', `Bearer ${riderReg.body.token}`)
+      .set('Authorization', `Bearer ${rider.token}`)
       .set('Idempotency-Key', 'rbac-test-1')
       .send({
         restaurantId: 'some-rest',
@@ -188,6 +199,19 @@ describe('Phase 1 — Tomato Live Backend Foundation', () => {
     expect(orderRes.body.id).toBeTruthy();
     expect(orderRes.body.status).toBe('PLACED');
     expect(orderRes.body.total).toBe(380);
+
+    // Reject client-supplied inconsistent total
+    const badTotalRes = await request(app)
+      .post('/api/orders')
+      .set('Authorization', `Bearer ${customer.token}`)
+      .set('Idempotency-Key', 'order-bad-total-1')
+      .send({
+        restaurantId: restaurant.id,
+        items: [{ name: 'Paneer Tikka', quantity: 2, price: 150 }],
+        total: 1,
+      });
+    expect(badTotalRes.status).toBe(400);
+    expect(badTotalRes.body.error.code).toBe('INVALID_ORDER_TOTAL');
   });
 
   it('7. handles duplicate Idempotency-Key without creating duplicate orders', async () => {

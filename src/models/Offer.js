@@ -35,6 +35,18 @@ const offerSchema = new mongoose.Schema(
       required: true,
       min: 1,
     },
+    expiryJobScheduledAt: {
+      type: Date,
+      default: null,
+    },
+    notificationSentAt: {
+      type: Date,
+      default: null,
+    },
+    nextDispatchScheduledAt: {
+      type: Date,
+      default: null,
+    },
   },
   {
     timestamps: true,

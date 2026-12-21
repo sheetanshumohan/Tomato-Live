@@ -619,12 +619,12 @@ describe('Phase 2 — Rider Location & Concurrency-Safe Dispatch Engine', () => 
 
     const orderId = await createReadyOrder({ customer, restaurant, key: 'race-acc-exp-1' });
     const dispatchRes = await dispatchService.dispatchOrder(orderId, {
-      offerExpiryMs: 120,
+      offerExpiryMs: 60,
       scheduleQueueJobs: false,
     });
 
-    // Wait right up to expiration boundary and fire both concurrently
-    await sleep(125);
+    // Race acceptance and expiration right at the deadline boundary (before expiry completes)
+    await sleep(55);
     const [accResult, expResult] = await Promise.allSettled([
       dispatchService.acceptOffer(rider.id, dispatchRes.offer.offerId),
       dispatchService.expireOffer(dispatchRes.offer.offerId, { scheduleQueueJobs: false }),

@@ -12,6 +12,11 @@ function getDispatchQueue() {
     dispatchQueue = new Queue(DISPATCH_QUEUE_NAME, {
       connection: queueConnection,
       defaultJobOptions: {
+        attempts: 5,
+        backoff: {
+          type: 'exponential',
+          delay: 500,
+        },
         removeOnComplete: 500,
         removeOnFail: 500,
       },

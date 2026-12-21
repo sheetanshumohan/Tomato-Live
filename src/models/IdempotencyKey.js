@@ -35,6 +35,10 @@ const idempotencyKeySchema = new mongoose.Schema(
       type: mongoose.Schema.Types.Mixed,
       default: null,
     },
+    processingExpiresAt: {
+      type: Date,
+      default: () => new Date(Date.now() + 15000),
+    },
     expiresAt: {
       type: Date,
       default: () => new Date(Date.now() + 24 * 60 * 60 * 1000),

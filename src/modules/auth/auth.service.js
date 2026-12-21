@@ -3,7 +3,7 @@ const { hashPassword, comparePassword } = require('../../utils/password');
 const { signToken } = require('../../utils/jwt');
 const { AppError } = require('../../middleware/errorHandler');
 
-async function registerUser({ name, email, password, role, riderCapacity }) {
+async function registerUser({ name, email, password }) {
   const existing = await User.findOne({ email: email.toLowerCase() });
   if (existing) {
     throw new AppError('Email is already registered', 409, 'EMAIL_EXISTS');
@@ -14,8 +14,7 @@ async function registerUser({ name, email, password, role, riderCapacity }) {
     name,
     email: email.toLowerCase(),
     passwordHash,
-    role,
-    riderCapacity: role === 'rider' ? riderCapacity || 2 : 2,
+    role: 'customer',
   });
 
   const token = signToken({
