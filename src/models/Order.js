@@ -49,6 +49,10 @@ const orderSchema = new mongoose.Schema(
       required: true,
       min: 0,
     },
+    deliveryLocation: {
+      lat: { type: Number },
+      lng: { type: Number },
+    },
     status: {
       type: String,
       enum: ORDER_STATUSES,

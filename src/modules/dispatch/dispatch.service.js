@@ -7,6 +7,8 @@ const { Offer } = require('../../models/Offer');
 const { AppError } = require('../../middleware/errorHandler');
 const { findNearbyOnlineRiders } = require('../riders/riders.service');
 const { getDispatchQueue } = require('./dispatch.queue');
+const trackingService = require('../tracking/tracking.service');
+const etaService = require('../tracking/eta.service');
 
 const ACTIVE_BULLMQ_STATES = new Set(['waiting', 'delayed', 'active', 'prioritized']);
 
@@ -550,6 +552,17 @@ async function acceptOffer(riderId, offerId) {
         order: assignedOrder.toJSON(),
       };
     });
+
+    if (result && result.order) {
+      const eta = await etaService.calculateOrderEta(result.order);
+      await trackingService.publishTrackingEvent(result.order.id, {
+        type: 'RIDER_ASSIGNED',
+        order_id: result.order.id,
+        status: result.order.status,
+        assigned_rider_id: result.order.assignedRiderId,
+        eta,
+      });
+    }
 
     return result;
   } finally {

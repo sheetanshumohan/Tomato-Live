@@ -2,6 +2,8 @@ const http = require('http');
 const env = require('./config/env');
 const { connectDB, disconnectDB } = require('./config/db');
 const { connectRedis, disconnectRedis } = require('./config/redis');
+const { initSocketIO, closeSocketIO } = require('./modules/tracking/socket');
+const { closeTrackingSubscriber } = require('./modules/tracking/tracking.service');
 const app = require('./app');
 
 let server;
@@ -14,6 +16,8 @@ async function startServer() {
   console.log('[API] Redis connected');
 
   server = http.createServer(app);
+  initSocketIO(server);
+
   server.listen(env.PORT, () => {
     console.log(`[API] Tomato Live server listening on port ${env.PORT} (${env.NODE_ENV})`);
   });
@@ -22,6 +26,8 @@ async function startServer() {
 async function shutdown(signal) {
   console.log(`[API] Received ${signal}, shutting down gracefully...`);
   try {
+    await closeSocketIO();
+    await closeTrackingSubscriber();
     if (server) {
       await new Promise((resolve) => server.close(resolve));
       console.log('[API] HTTP server closed');

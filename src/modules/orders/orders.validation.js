@@ -14,6 +14,12 @@ const createOrderSchema = {
       )
       .min(1),
     total: z.number().min(0).optional(),
+    deliveryLocation: z
+      .object({
+        lat: z.number().min(-90).max(90),
+        lng: z.number().min(-180).max(180),
+      })
+      .optional(),
   }),
 };
 

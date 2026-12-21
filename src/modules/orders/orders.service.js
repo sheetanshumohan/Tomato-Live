@@ -7,6 +7,7 @@ const { IdempotencyKey } = require('../../models/IdempotencyKey');
 const { OutboxEvent } = require('../../models/OutboxEvent');
 const { AppError } = require('../../middleware/errorHandler');
 const { validateTransition } = require('./orderStateMachine');
+const trackingService = require('../tracking/tracking.service');
 
 const DEFAULT_IDEMPOTENCY_PROCESSING_TTL_MS = 15000;
 
@@ -160,7 +161,7 @@ async function claimIdempotencyKey(
 }
 
 async function createOrder(
-  { customerId, restaurantId, items, total, idempotencyKey },
+  { customerId, restaurantId, items, total, deliveryLocation, idempotencyKey },
   options = {}
 ) {
   if (!idempotencyKey || !idempotencyKey.trim()) {
@@ -179,7 +180,12 @@ async function createOrder(
     );
   }
 
-  const normalizedPayload = { restaurantId, items, total: computedTotal };
+  const normalizedPayload = {
+    restaurantId,
+    items,
+    total: computedTotal,
+    ...(deliveryLocation ? { deliveryLocation } : {}),
+  };
   const requestHash = hashPayload(normalizedPayload);
   const filter = {
     key: idempotencyKey.trim(),
@@ -220,6 +226,7 @@ async function createOrder(
             restaurantId,
             items,
             total: computedTotal,
+            ...(deliveryLocation ? { deliveryLocation } : {}),
             status: 'PLACED',
             paymentStatus: 'PENDING',
           },
@@ -406,6 +413,14 @@ async function updateOrderStatus(orderId, nextStatus, reason, user) {
       }
 
       updatedOrderJson = updatedOrder.toJSON();
+    });
+
+    // Publish status update ONLY after the MongoDB transaction commits
+    await trackingService.publishTrackingEvent(updatedOrderJson.id, {
+      type: 'ORDER_STATUS_UPDATED',
+      order_id: updatedOrderJson.id,
+      status: updatedOrderJson.status,
+      assigned_rider_id: updatedOrderJson.assignedRiderId,
     });
 
     return updatedOrderJson;

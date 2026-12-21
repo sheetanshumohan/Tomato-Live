@@ -26,6 +26,11 @@ const envSchema = z.object({
   OUTBOX_LEASE_MS: z.coerce.number().int().positive().default(10000),
   DISPATCH_RETRY_DELAY_MS: z.coerce.number().int().positive().default(3000),
   DISPATCH_MAX_RETRY_DELAY_MS: z.coerce.number().int().positive().default(30000),
+
+  // Phase 3.1: Real-time tracking & ETA
+  AVERAGE_RIDER_SPEED_KMH: z.coerce.number().positive().default(25),
+  SSE_HEARTBEAT_INTERVAL_MS: z.coerce.number().int().positive().default(15000),
+  SSE_TICKET_TTL_SECONDS: z.coerce.number().int().positive().default(60),
 });
 
 const parsed = envSchema.safeParse(process.env);

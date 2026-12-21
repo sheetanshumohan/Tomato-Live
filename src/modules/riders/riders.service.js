@@ -1,7 +1,10 @@
 const env = require('../../config/env');
 const { getRedisClient } = require('../../config/redis');
 const { Offer } = require('../../models/Offer');
+const { Order } = require('../../models/Order');
 const { AppError } = require('../../middleware/errorHandler');
+const etaService = require('../tracking/eta.service');
+const trackingService = require('../tracking/tracking.service');
 
 const RIDERS_GEO_KEY = 'riders:geo';
 const RIDER_HEARTBEAT_PREFIX = 'rider:heartbeat:';
@@ -24,6 +27,31 @@ async function updateRiderLocation(riderId, { lat, lng }, user, options = {}) {
   pipeline.geoadd(RIDERS_GEO_KEY, lng, lat, riderId);
   pipeline.set(heartbeatKey, String(Date.now()), 'EX', ttlSeconds);
   await pipeline.exec();
+
+  // Broadcast location + updated ETA only for this rider's active assigned orders
+  const activeOrders = await Order.find({
+    assignedRiderId: riderId,
+    status: { $in: ['ACCEPTED', 'READY', 'PICKED_UP'] },
+  }).lean();
+
+  if (activeOrders.length > 0) {
+    const timestamp = new Date().toISOString();
+    const riderLocationOverride = { available: true, location: { lat, lng } };
+
+    await Promise.all(
+      activeOrders.map(async (order) => {
+        const eta = await etaService.calculateOrderEta(order, riderLocationOverride);
+        await trackingService.publishTrackingEvent(order.id, {
+          type: 'RIDER_LOCATION_UPDATED',
+          order_id: order.id,
+          rider_id: riderId,
+          location: { lat, lng },
+          eta,
+          timestamp,
+        });
+      })
+    );
+  }
 
   return {
     status: 'ok',

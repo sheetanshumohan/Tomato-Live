@@ -8,6 +8,7 @@ async function createOrder(req, res, next) {
       restaurantId: req.body.restaurantId,
       items: req.body.items,
       total: req.body.total,
+      deliveryLocation: req.body.deliveryLocation,
       idempotencyKey,
     });
     return res.status(result.statusCode).json(result.body);
