@@ -457,6 +457,11 @@ describe('Phase 3.1 — Real-Time Order Tracking & ETA', () => {
     const { orderId, rider, customer } = await setupAssignedOrder();
 
     await request(app)
+      .post(`/api/orders/${orderId}/status`)
+      .set('Authorization', `Bearer ${rider.token}`)
+      .send({ status: 'PICKED_UP' });
+
+    await request(app)
       .post(`/api/riders/${rider.id}/location`)
       .set('Authorization', `Bearer ${rider.token}`)
       .send({ lat: 27.17, lng: 78.0 });
@@ -481,7 +486,12 @@ describe('Phase 3.1 — Real-Time Order Tracking & ETA', () => {
   });
 
   it('13. returns ETA unavailable when delivery destination coordinates are missing', async () => {
-    const { orderId, customer } = await setupAssignedOrder({ withDeliveryLocation: false });
+    const { orderId, rider, customer } = await setupAssignedOrder({ withDeliveryLocation: false });
+
+    await request(app)
+      .post(`/api/orders/${orderId}/status`)
+      .set('Authorization', `Bearer ${rider.token}`)
+      .send({ status: 'PICKED_UP' });
 
     const snap = await trackingService.getInitialTrackingSnapshot(orderId, {
       id: customer.id,

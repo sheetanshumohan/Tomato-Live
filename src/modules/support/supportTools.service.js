@@ -110,6 +110,8 @@ async function classifyDelay(orderId) {
   if (!order) {
     return {
       reason: 'UNKNOWN_OR_INSUFFICIENT_DATA',
+      stage: null,
+      isDelayed: false,
       evidence: ['Order record not found'],
       timestamps: {},
       confidence: 'LOW',
@@ -125,8 +127,10 @@ async function classifyDelay(orderId) {
   if (order.status === 'PLACED' && order.paymentStatus !== 'SUCCEEDED') {
     return {
       reason: 'AWAITING_PAYMENT',
+      stage: 'PLACED',
+      isDelayed: false,
       evidence: [
-        `Order status is PLACED`,
+        'Order status is PLACED',
         `Payment status is ${order.paymentStatus}`,
       ],
       timestamps,
@@ -141,6 +145,8 @@ async function classifyDelay(orderId) {
   ) {
     return {
       reason: 'RESTAURANT_PREPARATION',
+      stage: order.status,
+      isDelayed: false,
       evidence: [
         `Order status is ${order.status}`,
         `Payment status is ${order.paymentStatus}`,
@@ -158,6 +164,8 @@ async function classifyDelay(orderId) {
 
     return {
       reason: 'AWAITING_RIDER_ASSIGNMENT',
+      stage: 'READY',
+      isDelayed: expiredCount > 0,
       evidence: [
         'Order status is READY with no assigned rider',
         `Dispatch attempts: ${offers.length} (pending: ${pendingCount}, expired: ${expiredCount})`,
@@ -168,13 +176,40 @@ async function classifyDelay(orderId) {
     };
   }
 
-  if (order.assignedRiderId && (order.status === 'READY' || order.status === 'PICKED_UP')) {
+  if (order.status === 'READY' && order.assignedRiderId) {
+    const riderLoc = await etaService.getRiderCurrentLocation(order.assignedRiderId);
+    const eta = await etaService.calculateOrderEta(order, riderLoc);
+    const evidence = [
+      `Order status is READY; rider ${order.assignedRiderId} is assigned and awaiting pickup at restaurant`,
+    ];
+    if (riderLoc.available && eta.available) {
+      evidence.push(
+        `Rider pickup ETA (${eta.estimateType}): ${eta.distanceKm} km, ~${eta.etaMinutes} min`
+      );
+    } else {
+      evidence.push(`Rider location status: ${riderLoc.reason || eta.reason}`);
+    }
+
+    return {
+      reason: 'RIDER_ASSIGNED_AWAITING_PICKUP',
+      stage: 'READY',
+      isDelayed: false,
+      evidence,
+      timestamps,
+      confidence: 'HIGH',
+      sufficientData: true,
+    };
+  }
+
+  if (order.status === 'PICKED_UP' && order.assignedRiderId) {
     const riderLoc = await etaService.getRiderCurrentLocation(order.assignedRiderId);
     if (!riderLoc.available) {
       return {
         reason: 'RIDER_LOCATION_STALE',
+        stage: 'PICKED_UP',
+        isDelayed: false,
         evidence: [
-          `Order status is ${order.status} with assigned rider ${order.assignedRiderId}`,
+          `Order status is PICKED_UP with assigned rider ${order.assignedRiderId}`,
           `Rider location status: ${riderLoc.reason}`,
         ],
         timestamps,
@@ -185,15 +220,19 @@ async function classifyDelay(orderId) {
 
     const eta = await etaService.calculateOrderEta(order, riderLoc);
     const evidence = [
-      `Order status is ${order.status} with assigned rider ${order.assignedRiderId}`,
-      `Rider has active heartbeat and coordinates`,
+      `Order status is PICKED_UP with assigned rider ${order.assignedRiderId}`,
+      'Rider has active heartbeat and coordinates',
     ];
     if (eta.available) {
-      evidence.push(`Straight-line distance ${eta.distanceKm} km, estimated ${eta.etaMinutes} min`);
+      evidence.push(
+        `Delivery ETA (${eta.estimateType}): ${eta.distanceKm} km, ~${eta.etaMinutes} min`
+      );
     }
 
     return {
       reason: 'RIDER_EN_ROUTE',
+      stage: 'PICKED_UP',
+      isDelayed: false,
       evidence,
       timestamps,
       confidence: eta.available ? 'HIGH' : 'MEDIUM',
@@ -203,6 +242,8 @@ async function classifyDelay(orderId) {
 
   return {
     reason: 'UNKNOWN_OR_INSUFFICIENT_DATA',
+    stage: order.status,
+    isDelayed: false,
     evidence: [
       `Order is in ${order.status} state with insufficient delay indicators`,
     ],

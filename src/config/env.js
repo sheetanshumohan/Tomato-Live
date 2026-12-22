@@ -42,6 +42,7 @@ const envSchema = z.object({
   AI_BASE_URL: z.string().url().default('https://api.openai.com/v1'),
   AI_TIMEOUT_MS: z.coerce.number().int().positive().default(15000),
   AI_MAX_TOOL_ITERATIONS: z.coerce.number().int().min(1).max(10).default(4),
+  AI_MAX_TOOL_CALLS: z.coerce.number().int().min(1).max(30).default(8),
 });
 
 const parsed = envSchema.safeParse(process.env);

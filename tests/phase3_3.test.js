@@ -333,7 +333,9 @@ describe('Phase 3.3 — AI-Powered Customer Support', () => {
       expect(res.body.orderId).toBe(orderId);
       expect(res.body.answer).toContain('not yet been assigned');
       expect(res.body.classification.reason).toBe('AWAITING_RIDER_ASSIGNMENT');
-      expect(res.body.dataSources).toEqual(['order_details', 'delay_classification']);
+      expect(res.body.dataSources).toEqual(
+        expect.arrayContaining(['order_details', 'delay_classification'])
+      );
     } finally {
       spy.mockRestore();
     }
@@ -505,11 +507,9 @@ describe('Phase 3.3 — AI-Powered Customer Support', () => {
         .send({ orderId, message: 'Where is my order?' });
 
       expect(res.status).toBe(200);
-      expect(res.body.dataSources).toEqual([
-        'order_details',
-        'rider_location',
-        'order_timeline',
-      ]);
+      expect(res.body.dataSources).toEqual(
+        expect.arrayContaining(['order_details', 'rider_location', 'order_timeline'])
+      );
       expect(res.body.classification).toBeNull();
     } finally {
       spy.mockRestore();

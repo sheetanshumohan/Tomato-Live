@@ -1,5 +1,6 @@
 const env = require('../../config/env');
 const { getRedisClient } = require('../../config/redis');
+const { User } = require('../../models/User');
 
 const EARTH_RADIUS_KM = 6371;
 const RIDERS_GEO_KEY = 'riders:geo';
@@ -68,14 +69,66 @@ async function getRiderCurrentLocation(riderId) {
   }
 }
 
+async function resolveTargetLocationForOrder(order, options = {}) {
+  // Case A: READY + assigned rider -> travel towards restaurant pickup location
+  if (order.status === 'READY') {
+    let restLoc = options.restaurantLocation || order.restaurantLocation || null;
+    if (!restLoc && order.restaurantId) {
+      const restaurant = await User.findOne({ id: order.restaurantId, role: 'restaurant' })
+        .select('location')
+        .lean();
+      restLoc = restaurant?.location || null;
+    }
+    if (!hasValidCoords(restLoc)) {
+      return {
+        ok: false,
+        reason: 'RESTAURANT_LOCATION_MISSING',
+        targetType: 'restaurant_pickup',
+      };
+    }
+    return { ok: true, location: restLoc, targetType: 'restaurant_pickup' };
+  }
+
+  // Case B: PICKED_UP -> travel towards customer delivery destination
+  if (order.status === 'PICKED_UP') {
+    if (!hasValidCoords(order.deliveryLocation)) {
+      return {
+        ok: false,
+        reason: 'DELIVERY_LOCATION_MISSING',
+        targetType: 'customer_delivery',
+      };
+    }
+    return { ok: true, location: order.deliveryLocation, targetType: 'customer_delivery' };
+  }
+
+  if (order.status === 'DELIVERED' || order.status === 'CANCELLED') {
+    return {
+      ok: false,
+      reason: `ORDER_${order.status}`,
+      targetType: null,
+    };
+  }
+
+  if (!hasValidCoords(order.deliveryLocation)) {
+    return {
+      ok: false,
+      reason: 'DELIVERY_LOCATION_MISSING',
+      targetType: 'customer_delivery',
+    };
+  }
+
+  return { ok: true, location: order.deliveryLocation, targetType: 'customer_delivery' };
+}
+
 async function calculateOrderEta(order, riderLocationOverride = null, options = {}) {
   const calculatedAt = new Date().toISOString();
   const averageSpeedKmh = options.averageSpeedKmh ?? env.AVERAGE_RIDER_SPEED_KMH;
 
-  if (!order || !hasValidCoords(order.deliveryLocation)) {
+  if (!order) {
     return {
       available: false,
-      reason: 'DELIVERY_LOCATION_MISSING',
+      reason: 'ORDER_NOT_FOUND',
+      targetType: null,
       estimateType: 'straight_line_haversine',
       calculatedAt,
     };
@@ -85,6 +138,18 @@ async function calculateOrderEta(order, riderLocationOverride = null, options = 
     return {
       available: false,
       reason: 'RIDER_NOT_ASSIGNED',
+      targetType: null,
+      estimateType: 'straight_line_haversine',
+      calculatedAt,
+    };
+  }
+
+  const target = await resolveTargetLocationForOrder(order, options);
+  if (!target.ok) {
+    return {
+      available: false,
+      reason: target.reason,
+      targetType: target.targetType,
       estimateType: 'straight_line_haversine',
       calculatedAt,
     };
@@ -95,6 +160,7 @@ async function calculateOrderEta(order, riderLocationOverride = null, options = 
     return {
       available: false,
       reason: riderLoc?.reason || 'RIDER_LOCATION_UNAVAILABLE',
+      targetType: target.targetType,
       estimateType: 'straight_line_haversine',
       calculatedAt,
     };
@@ -103,8 +169,8 @@ async function calculateOrderEta(order, riderLocationOverride = null, options = 
   const distanceKm = calculateHaversineDistanceKm(
     riderLoc.location.lat,
     riderLoc.location.lng,
-    order.deliveryLocation.lat,
-    order.deliveryLocation.lng
+    target.location.lat,
+    target.location.lng
   );
 
   const hours = distanceKm / averageSpeedKmh;
@@ -113,6 +179,7 @@ async function calculateOrderEta(order, riderLocationOverride = null, options = 
 
   return {
     available: true,
+    targetType: target.targetType,
     distanceKm: Number(distanceKm.toFixed(3)),
     etaMinutes,
     etaSeconds,
