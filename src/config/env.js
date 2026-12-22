@@ -35,6 +35,13 @@ const envSchema = z.object({
   SOCKET_ALLOWED_ORIGINS: z.string().optional(),
   RIDER_SYNC_MAX_RETRIES: z.coerce.number().int().min(0).max(10).default(3),
   RIDER_SYNC_RETRY_DELAY_MS: z.coerce.number().int().positive().default(150),
+
+  // Phase 3.3: AI Customer Support
+  AI_API_KEY: z.string().optional(),
+  AI_MODEL: z.string().default('gpt-4o-mini'),
+  AI_BASE_URL: z.string().url().default('https://api.openai.com/v1'),
+  AI_TIMEOUT_MS: z.coerce.number().int().positive().default(15000),
+  AI_MAX_TOOL_ITERATIONS: z.coerce.number().int().min(1).max(10).default(4),
 });
 
 const parsed = envSchema.safeParse(process.env);
