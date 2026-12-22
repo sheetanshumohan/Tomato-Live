@@ -1,3 +1,4 @@
+const env = require('../../config/env');
 const { Order } = require('../../models/Order');
 const { Offer } = require('../../models/Offer');
 const { OutboxEvent } = require('../../models/OutboxEvent');
@@ -105,7 +106,31 @@ async function getOrderTimeline(orderId) {
   };
 }
 
-async function classifyDelay(orderId) {
+function extractTransitionTimestamps(outboxEvents) {
+  const timestamps = {
+    acceptedAt: null,
+    readyAt: null,
+    assignedAt: null,
+    pickedUpAt: null,
+  };
+
+  for (const ev of outboxEvents) {
+    const ts = ev.payload?.timestamp || (ev.createdAt ? new Date(ev.createdAt).toISOString() : null);
+    if (!ts) continue;
+
+    if (ev.eventType === 'ORDER_STATUS_UPDATED') {
+      if (ev.payload?.status === 'ACCEPTED') timestamps.acceptedAt = ts;
+      if (ev.payload?.status === 'READY') timestamps.readyAt = ts;
+      if (ev.payload?.status === 'PICKED_UP') timestamps.pickedUpAt = ts;
+    } else if (ev.eventType === 'RIDER_ASSIGNED') {
+      timestamps.assignedAt = ts;
+    }
+  }
+
+  return timestamps;
+}
+
+async function classifyDelay(orderId, options = {}) {
   const order = await Order.findOne({ id: orderId }).lean();
   if (!order) {
     return {
@@ -119,9 +144,26 @@ async function classifyDelay(orderId) {
     };
   }
 
+  const dispatchThreshold =
+    options.dispatchDelayThresholdSeconds ?? env.SUPPORT_DISPATCH_DELAY_THRESHOLD_SECONDS;
+  const pickupThreshold =
+    options.pickupDelayThresholdSeconds ?? env.SUPPORT_PICKUP_DELAY_THRESHOLD_SECONDS;
+  const deliveryBuffer =
+    options.deliveryDelayBufferSeconds ?? env.SUPPORT_DELIVERY_DELAY_BUFFER_SECONDS;
+  const nowMs = options.now ? new Date(options.now).getTime() : Date.now();
+
+  const outboxEvents = await OutboxEvent.find({
+    aggregateId: orderId,
+    eventType: { $in: ['ORDER_STATUS_UPDATED', 'RIDER_ASSIGNED'] },
+  })
+    .sort({ createdAt: 1 })
+    .lean();
+
+  const transitionTs = extractTransitionTimestamps(outboxEvents);
   const timestamps = {
     createdAt: order.createdAt ? new Date(order.createdAt).toISOString() : null,
     updatedAt: order.updatedAt ? new Date(order.updatedAt).toISOString() : null,
+    ...transitionTs,
   };
 
   if (order.status === 'PLACED' && order.paymentStatus !== 'SUCCEEDED') {
@@ -129,10 +171,7 @@ async function classifyDelay(orderId) {
       reason: 'AWAITING_PAYMENT',
       stage: 'PLACED',
       isDelayed: false,
-      evidence: [
-        'Order status is PLACED',
-        `Payment status is ${order.paymentStatus}`,
-      ],
+      evidence: ['Order status is PLACED', `Payment status is ${order.paymentStatus}`],
       timestamps,
       confidence: 'HIGH',
       sufficientData: true,
@@ -147,10 +186,7 @@ async function classifyDelay(orderId) {
       reason: 'RESTAURANT_PREPARATION',
       stage: order.status,
       isDelayed: false,
-      evidence: [
-        `Order status is ${order.status}`,
-        `Payment status is ${order.paymentStatus}`,
-      ],
+      evidence: [`Order status is ${order.status}`, `Payment status is ${order.paymentStatus}`],
       timestamps,
       confidence: 'HIGH',
       sufficientData: true,
@@ -162,12 +198,30 @@ async function classifyDelay(orderId) {
     const expiredCount = offers.filter((o) => o.status === 'EXPIRED').length;
     const pendingCount = offers.filter((o) => o.status === 'PENDING').length;
 
+    if (!transitionTs.readyAt) {
+      return {
+        reason: 'UNKNOWN_OR_INSUFFICIENT_DATA',
+        stage: 'READY',
+        isDelayed: false,
+        evidence: [
+          'Order is READY without an assigned rider, but the READY transition timestamp is missing',
+        ],
+        timestamps,
+        confidence: 'LOW',
+        sufficientData: false,
+      };
+    }
+
+    const readyMs = new Date(transitionTs.readyAt).getTime();
+    const elapsedSeconds = Math.max(0, Math.round((nowMs - readyMs) / 1000));
+    const isDelayed = elapsedSeconds > dispatchThreshold;
+
     return {
       reason: 'AWAITING_RIDER_ASSIGNMENT',
       stage: 'READY',
-      isDelayed: expiredCount > 0,
+      isDelayed,
       evidence: [
-        'Order status is READY with no assigned rider',
+        `Order has been READY for ${elapsedSeconds}s (dispatch threshold: ${dispatchThreshold}s)`,
         `Dispatch attempts: ${offers.length} (pending: ${pendingCount}, expired: ${expiredCount})`,
       ],
       timestamps,
@@ -177,10 +231,28 @@ async function classifyDelay(orderId) {
   }
 
   if (order.status === 'READY' && order.assignedRiderId) {
+    if (!transitionTs.assignedAt) {
+      return {
+        reason: 'UNKNOWN_OR_INSUFFICIENT_DATA',
+        stage: 'READY',
+        isDelayed: false,
+        evidence: [
+          `Order is READY with assigned rider ${order.assignedRiderId}, but RIDER_ASSIGNED timestamp is missing`,
+        ],
+        timestamps,
+        confidence: 'LOW',
+        sufficientData: false,
+      };
+    }
+
+    const assignedMs = new Date(transitionTs.assignedAt).getTime();
+    const elapsedSeconds = Math.max(0, Math.round((nowMs - assignedMs) / 1000));
+    const isDelayed = elapsedSeconds > pickupThreshold;
+
     const riderLoc = await etaService.getRiderCurrentLocation(order.assignedRiderId);
     const eta = await etaService.calculateOrderEta(order, riderLoc);
     const evidence = [
-      `Order status is READY; rider ${order.assignedRiderId} is assigned and awaiting pickup at restaurant`,
+      `Rider ${order.assignedRiderId} assigned ${elapsedSeconds}s ago (pickup threshold: ${pickupThreshold}s)`,
     ];
     if (riderLoc.available && eta.available) {
       evidence.push(
@@ -193,7 +265,7 @@ async function classifyDelay(orderId) {
     return {
       reason: 'RIDER_ASSIGNED_AWAITING_PICKUP',
       stage: 'READY',
-      isDelayed: false,
+      isDelayed,
       evidence,
       timestamps,
       confidence: 'HIGH',
@@ -202,15 +274,31 @@ async function classifyDelay(orderId) {
   }
 
   if (order.status === 'PICKED_UP' && order.assignedRiderId) {
+    if (!transitionTs.pickedUpAt) {
+      return {
+        reason: 'UNKNOWN_OR_INSUFFICIENT_DATA',
+        stage: 'PICKED_UP',
+        isDelayed: false,
+        evidence: [
+          `Order is PICKED_UP with assigned rider ${order.assignedRiderId}, but PICKED_UP transition timestamp is missing`,
+        ],
+        timestamps,
+        confidence: 'LOW',
+        sufficientData: false,
+      };
+    }
+
+    const pickedUpMs = new Date(transitionTs.pickedUpAt).getTime();
+    const elapsedSincePickup = Math.max(0, Math.round((nowMs - pickedUpMs) / 1000));
+
     const riderLoc = await etaService.getRiderCurrentLocation(order.assignedRiderId);
     if (!riderLoc.available) {
       return {
         reason: 'RIDER_LOCATION_STALE',
         stage: 'PICKED_UP',
-        isDelayed: false,
+        isDelayed: elapsedSincePickup > deliveryBuffer,
         evidence: [
-          `Order status is PICKED_UP with assigned rider ${order.assignedRiderId}`,
-          `Rider location status: ${riderLoc.reason}`,
+          `Order picked up ${elapsedSincePickup}s ago; rider location is unavailable (${riderLoc.reason})`,
         ],
         timestamps,
         confidence: 'HIGH',
@@ -219,9 +307,11 @@ async function classifyDelay(orderId) {
     }
 
     const eta = await etaService.calculateOrderEta(order, riderLoc);
+    const expectedWindowSeconds = (eta.available ? eta.etaSeconds : 0) + deliveryBuffer;
+    const isDelayed = elapsedSincePickup > expectedWindowSeconds;
+
     const evidence = [
-      `Order status is PICKED_UP with assigned rider ${order.assignedRiderId}`,
-      'Rider has active heartbeat and coordinates',
+      `Order picked up ${elapsedSincePickup}s ago (ETA + buffer threshold: ${expectedWindowSeconds}s)`,
     ];
     if (eta.available) {
       evidence.push(
@@ -232,7 +322,7 @@ async function classifyDelay(orderId) {
     return {
       reason: 'RIDER_EN_ROUTE',
       stage: 'PICKED_UP',
-      isDelayed: false,
+      isDelayed,
       evidence,
       timestamps,
       confidence: eta.available ? 'HIGH' : 'MEDIUM',
@@ -244,9 +334,7 @@ async function classifyDelay(orderId) {
     reason: 'UNKNOWN_OR_INSUFFICIENT_DATA',
     stage: order.status,
     isDelayed: false,
-    evidence: [
-      `Order is in ${order.status} state with insufficient delay indicators`,
-    ],
+    evidence: [`Order is in ${order.status} state with insufficient delay indicators`],
     timestamps,
     confidence: 'LOW',
     sufficientData: false,

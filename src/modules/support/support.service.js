@@ -1,6 +1,6 @@
 const { z } = require('zod');
 const env = require('../../config/env');
-const { Order } = require('../../models/Order');
+const { Order, ORDER_STATUSES } = require('../../models/Order');
 const { AppError } = require('../../middleware/errorHandler');
 const aiProvider = require('./aiProvider.service');
 const supportTools = require('./supportTools.service');
@@ -218,6 +218,90 @@ async function gatherMandatoryContext(orderId, message) {
   return { context, dataSources, classification };
 }
 
+function buildFactualSummary({ orderDetails, riderLocation, classification }) {
+  const parts = [
+    `Order ${orderDetails.orderId} is currently ${orderDetails.status} (payment: ${orderDetails.paymentStatus}).`,
+  ];
+
+  if (!orderDetails.assignedRiderId) {
+    parts.push('No delivery rider has been assigned yet.');
+  } else if (riderLocation) {
+    if (!riderLocation.available) {
+      parts.push(
+        `Rider ${orderDetails.assignedRiderId} is assigned, but live rider location is currently unavailable (${riderLocation.reason}).`
+      );
+    } else {
+      const { lat, lng } = riderLocation.location;
+      parts.push(`Rider ${orderDetails.assignedRiderId} last reported location (${lat}, ${lng}).`);
+      if (riderLocation.eta && riderLocation.eta.available) {
+        const label =
+          riderLocation.eta.targetType === 'restaurant_pickup'
+            ? 'Estimated pickup arrival at restaurant (straight-line approximation)'
+            : 'Estimated delivery arrival (straight-line approximation)';
+        parts.push(
+          `${label}: ~${riderLocation.eta.etaMinutes} min (${riderLocation.eta.distanceKm} km).`
+        );
+      } else if (riderLocation.eta) {
+        parts.push(`ETA is currently unavailable (${riderLocation.eta.reason}).`);
+      }
+    }
+  }
+
+  if (classification) {
+    parts.push(
+      `Stage assessment: ${classification.reason} (delayed: ${classification.isDelayed ? 'yes' : 'no'}, confidence: ${classification.confidence}).`
+    );
+  }
+
+  return parts.join(' ');
+}
+
+function hasFactualContradiction(llmText, { orderDetails, riderLocation }) {
+  // 1. Check if LLM mentions a different order status keyword
+  const upper = llmText.toUpperCase();
+  for (const status of ORDER_STATUSES) {
+    const regex = new RegExp(`\\b${status}\\b`);
+    if (regex.test(upper) && status !== orderDetails.status) {
+      return true;
+    }
+  }
+
+  // 2. Check if LLM invents coordinates when rider location is unavailable or doesn't match
+  const coordMatches = llmText.match(/-?\d{1,3}\.\d{3,}/g) || [];
+  if (coordMatches.length > 0) {
+    if (!riderLocation || !riderLocation.available || !riderLocation.location) {
+      return true;
+    }
+    const { lat, lng } = riderLocation.location;
+    const allMatchKnown = coordMatches.every((numStr) => {
+      const val = Number.parseFloat(numStr);
+      return (
+        Math.abs(val - lat) < 0.01 ||
+        Math.abs(val - lng) < 0.01 ||
+        (riderLocation.eta?.available && Math.abs(val - riderLocation.eta.distanceKm) < 0.01)
+      );
+    });
+    if (!allMatchKnown) {
+      return true;
+    }
+  }
+
+  // 3. Check if LLM invents an ETA duration when ETA is unavailable or mismatches
+  const etaMatches = [...llmText.matchAll(/\b(\d+)\s*(?:min|minute|minutes)\b/gi)];
+  if (etaMatches.length > 0) {
+    if (!riderLocation || !riderLocation.eta || !riderLocation.eta.available) {
+      return true;
+    }
+    const actualMinutes = riderLocation.eta.etaMinutes;
+    const anyMismatch = etaMatches.some((m) => Number.parseInt(m[1], 10) !== actualMinutes);
+    if (anyMismatch) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 async function askSupport({ orderId, message, user }, options = {}) {
   const order = await Order.findOne({ id: orderId }).lean();
   if (!order) {
@@ -262,10 +346,23 @@ async function askSupport({ orderId, message, user }, options = {}) {
     const toolCalls = Array.isArray(assistantMsg.tool_calls) ? assistantMsg.tool_calls : [];
 
     if (toolCalls.length === 0) {
-      const answer = typeof assistantMsg.content === 'string' ? assistantMsg.content.trim() : '';
-      if (!answer) {
+      const rawLlmAnswer =
+        typeof assistantMsg.content === 'string' ? assistantMsg.content.trim() : '';
+      if (!rawLlmAnswer) {
         throw new AppError('AI provider returned an empty answer', 502, 'AI_PROVIDER_ERROR');
       }
+
+      const authoritativeFacts = {
+        orderDetails: context.orderDetails,
+        riderLocation: context.riderLocation || null,
+        classification,
+      };
+      const factualSummary = buildFactualSummary(authoritativeFacts);
+      const contradicted = hasFactualContradiction(rawLlmAnswer, authoritativeFacts);
+
+      // Never allow LLM free-text to override or contradict verified backend facts
+      const answer = contradicted ? factualSummary : `${factualSummary} ${rawLlmAnswer}`;
+
       return {
         orderId,
         answer,
@@ -292,6 +389,10 @@ async function askSupport({ orderId, message, user }, options = {}) {
 
       const { dataSource, result } = await executeAuthorizedTool(tc, orderId);
       dataSources.add(dataSource);
+
+      if (tc.function.name === 'getRiderLocation' && result) {
+        context.riderLocation = result;
+      }
 
       if (tc.function.name === 'classifyDelay' && result) {
         classification = {

@@ -235,10 +235,22 @@ describe('Phase 3.3.1 — AI Grounding, Strict Tool Validation & Pickup vs Deliv
     const { rider, restaurant, customer } = await setupActors();
     const orderId = await createOrder({ customer, restaurant, key: 'eta-deliv-1' });
 
-    await Order.updateOne(
-      { id: orderId },
-      { $set: { status: 'PICKED_UP', assignedRiderId: rider.id, paymentStatus: 'SUCCEEDED' } }
-    );
+    await Order.updateOne({ id: orderId }, { $set: { paymentStatus: 'SUCCEEDED' } });
+    await request(app)
+      .post(`/api/orders/${orderId}/status`)
+      .set('Authorization', `Bearer ${restaurant.token}`)
+      .send({ status: 'ACCEPTED' });
+    await request(app)
+      .post(`/api/orders/${orderId}/status`)
+      .set('Authorization', `Bearer ${restaurant.token}`)
+      .send({ status: 'READY' });
+
+    const d = await dispatchService.dispatchOrder(orderId, { scheduleQueueJobs: false });
+    await dispatchService.acceptOffer(rider.id, d.offer.offerId);
+    await request(app)
+      .post(`/api/orders/${orderId}/status`)
+      .set('Authorization', `Bearer ${rider.token}`)
+      .send({ status: 'PICKED_UP' });
 
     const loc = await supportTools.getRiderLocation(orderId);
     expect(loc.eta.available).toBe(true);
