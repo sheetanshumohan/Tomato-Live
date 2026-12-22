@@ -4,6 +4,26 @@ const { Order } = require('../../models/Order');
 const { WebhookEvent } = require('../../models/WebhookEvent');
 const { AppError } = require('../../middleware/errorHandler');
 
+function toMinorUnits(amount) {
+  if (typeof amount !== 'number' || !Number.isFinite(amount) || amount <= 0) {
+    throw new AppError(
+      'Payment amount must be a finite positive number',
+      400,
+      'PAYMENT_AMOUNT_MISMATCH'
+    );
+  }
+  const scaled = amount * 100;
+  const paise = Math.round(scaled);
+  if (Math.abs(scaled - paise) > 1e-9) {
+    throw new AppError(
+      'Payment amount must have at most two decimal places',
+      400,
+      'PAYMENT_AMOUNT_MISMATCH'
+    );
+  }
+  return paise;
+}
+
 function computePayloadHash(event) {
   const canonical = JSON.stringify({
     id: event.id,
@@ -25,6 +45,7 @@ async function processPaymentWebhook(event) {
     );
   }
 
+  const incomingPaise = toMinorUnits(event.data.amount);
   const payloadHash = computePayloadHash(event);
   const session = await mongoose.startSession();
 
@@ -69,7 +90,8 @@ async function processPaymentWebhook(event) {
         throw new AppError('Order not found', 404, 'ORDER_NOT_FOUND');
       }
 
-      if (Math.abs(event.data.amount - order.total) > 0.01) {
+      const expectedPaise = Math.round(order.total * 100);
+      if (incomingPaise !== expectedPaise) {
         throw new AppError(
           'Payment amount does not match order total',
           400,
@@ -126,6 +148,7 @@ async function processPaymentWebhook(event) {
 }
 
 module.exports = {
+  toMinorUnits,
   computePayloadHash,
   processPaymentWebhook,
 };
