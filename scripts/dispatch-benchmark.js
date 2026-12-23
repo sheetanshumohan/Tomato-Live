@@ -156,16 +156,122 @@ function validateBenchmarkTargets(env = process.env) {
   return {
     mongoUri,
     redisUrl,
+    mongoHosts,
+    redisHost,
+    redisPort: Number(redisParsed.port || 6379),
+    allowRemote,
     safeMongoUri: sanitizeUri(mongoUri),
     safeRedisUrl: sanitizeUri(redisUrl),
   };
+}
+
+function normalizeHostName(host) {
+  if (!host || typeof host !== 'string') return '';
+  const trimmed = host.trim().toLowerCase();
+  if (trimmed.startsWith('[')) {
+    const end = trimmed.indexOf(']');
+    return end !== -1 ? trimmed.slice(0, end + 1) : trimmed;
+  }
+  return trimmed.split(':')[0];
+}
+
+function extractConnectedMongoHosts(db) {
+  const hosts = new Set();
+  const client = db?.client;
+
+  const servers = client?.topology?.description?.servers;
+  if (servers && typeof servers.keys === 'function') {
+    for (const addr of servers.keys()) {
+      const h = normalizeHostName(addr);
+      if (h) hosts.add(h);
+    }
+  }
+
+  const optionHosts = client?.options?.hosts || client?.s?.options?.hosts;
+  if (Array.isArray(optionHosts)) {
+    for (const entry of optionHosts) {
+      const raw = typeof entry === 'string' ? entry : entry?.host;
+      const h = normalizeHostName(raw);
+      if (h) hosts.add(h);
+    }
+  }
+
+  if (hosts.size === 0 && typeof client?.s?.url === 'string') {
+    try {
+      const { hosts: urlHosts } = extractHostsFromMongoUri(client.s.url);
+      for (const h of urlHosts) hosts.add(h);
+    } catch {
+      // ignore unparseable url
+    }
+  }
+
+  return Array.from(hosts);
+}
+
+/**
+ * Independently verifies that the live MongoDB `db` handle and ioredis `redis` handle
+ * actually point to the validated benchmark database, Redis DB 1, and expected hosts/ports.
+ */
+function verifyConnectedBenchmarkHandles({ db, redis, expected }) {
+  // 1. Verify actual MongoDB database name & connected hosts
+  if (!db || db.databaseName !== REQUIRED_BENCHMARK_DB) {
+    throw new Error(
+      `SAFETY BLOCK: Connected MongoDB databaseName must be "${REQUIRED_BENCHMARK_DB}", got "${db?.databaseName || '(none)'}"`
+    );
+  }
+
+  const connectedMongoHosts = extractConnectedMongoHosts(db);
+  if (connectedMongoHosts.length === 0) {
+    throw new Error('SAFETY BLOCK: Unable to verify connected MongoDB host(s) from db.client');
+  }
+
+  const expectedMongoHostSet = new Set(expected.mongoHosts.map(normalizeHostName));
+  for (const host of connectedMongoHosts) {
+    if (!expected.allowRemote && !LOOPBACK_HOSTS.has(host)) {
+      throw new Error(`SAFETY BLOCK: Connected MongoDB host "${host}" is not a loopback host`);
+    }
+    if (!expectedMongoHostSet.has(host)) {
+      throw new Error(
+        `SAFETY BLOCK: Connected MongoDB host "${host}" does not match validated BENCHMARK_MONGO_URI host(s) (${expected.mongoHosts.join(',')})`
+      );
+    }
+  }
+
+  // 2. Verify actual ioredis DB index, host, and port
+  const actualRedisDb = Number(redis?.condition?.select ?? redis?.options?.db ?? 0);
+  if (actualRedisDb !== Number(REQUIRED_REDIS_DB)) {
+    throw new Error(
+      `SAFETY BLOCK: Connected Redis DB index must be ${REQUIRED_REDIS_DB}, got ${actualRedisDb}`
+    );
+  }
+
+  const actualRedisHost = normalizeHostName(redis?.options?.host);
+  if (!actualRedisHost) {
+    throw new Error('SAFETY BLOCK: Unable to verify connected Redis host from redis.options');
+  }
+  if (!expected.allowRemote && !LOOPBACK_HOSTS.has(actualRedisHost)) {
+    throw new Error(`SAFETY BLOCK: Connected Redis host "${actualRedisHost}" is not a loopback host`);
+  }
+  if (actualRedisHost !== normalizeHostName(expected.redisHost)) {
+    throw new Error(
+      `SAFETY BLOCK: Connected Redis host "${actualRedisHost}" does not match validated BENCHMARK_REDIS_URL host "${expected.redisHost}"`
+    );
+  }
+
+  const actualRedisPort = Number(redis?.options?.port ?? 6379);
+  if (actualRedisPort !== expected.redisPort) {
+    throw new Error(
+      `SAFETY BLOCK: Connected Redis port ${actualRedisPort} does not match validated BENCHMARK_REDIS_URL port ${expected.redisPort}`
+    );
+  }
 }
 
 /**
  * Safely resets only validated benchmark MongoDB database and targeted Tomato Live Redis keys.
  */
 async function cleanupBenchmarkData({ db, redis, env = process.env }) {
-  validateBenchmarkTargets(env);
+  const expected = validateBenchmarkTargets(env);
+  verifyConnectedBenchmarkHandles({ db, redis, expected });
 
   await db.dropDatabase();
 
