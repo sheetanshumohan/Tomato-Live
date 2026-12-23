@@ -11,11 +11,13 @@ const { User } = require('../src/models/User');
 const { OutboxEvent } = require('../src/models/OutboxEvent');
 
 const BENCHMARK_PORT = Number(process.env.BENCHMARK_PORT || 3199);
-const BENCHMARK_MONGO_URI =
-  process.env.BENCHMARK_MONGO_URI ||
+const DEFAULT_BENCHMARK_MONGO_URI =
   'mongodb://127.0.0.1:27018/tomato_live_benchmark?replicaSet=rs0';
-const BENCHMARK_REDIS_URL =
-  process.env.BENCHMARK_REDIS_URL || 'redis://127.0.0.1:6379/1';
+const DEFAULT_BENCHMARK_REDIS_URL = 'redis://127.0.0.1:6379/1';
+const REQUIRED_BENCHMARK_DB = 'tomato_live_benchmark';
+const REQUIRED_REDIS_DB = '1';
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
 const WEBHOOK_SECRET =
   process.env.PAYMENT_WEBHOOK_SECRET || 'whsec_aiopen_r2_test';
 const JWT_SECRET =
@@ -30,6 +32,162 @@ const BENCHMARK_WINDOW_MS = 120_000;
 const BASE_URL = `http://127.0.0.1:${BENCHMARK_PORT}`;
 
 const CITY_CENTER = { lat: 27.1767, lng: 78.0081 };
+
+const REDIS_BENCHMARK_PATTERNS = [
+  'rider:geo',
+  'rider:heartbeat:*',
+  'rider:offers:*',
+  'order:tracking:*',
+  'sse:ticket:*',
+  'bull:order-dispatch:*',
+];
+
+function sanitizeUri(rawUri) {
+  try {
+    const parsed = new URL(rawUri);
+    if (parsed.username) parsed.username = '***';
+    if (parsed.password) parsed.password = '***';
+    return parsed.toString();
+  } catch {
+    return '[invalid-uri]';
+  }
+}
+
+function extractHostsFromMongoUri(rawUri) {
+  const parsed = new URL(rawUri);
+  // Handle comma-separated replica set hosts by inspecting authority between @ (or //) and /
+  const withoutScheme = rawUri.replace(/^mongodb(\+srv)?:\/\//i, '');
+  const authorityAndRest = withoutScheme.split('/')[0];
+  const hostPortList = authorityAndRest.includes('@')
+    ? authorityAndRest.split('@').slice(1).join('@')
+    : authorityAndRest;
+
+  const hosts = hostPortList
+    .split(',')
+    .map((entry) => {
+      const trimmed = entry.trim();
+      if (trimmed.startsWith('[')) {
+        const endBracket = trimmed.indexOf(']');
+        return endBracket !== -1 ? trimmed.slice(0, endBracket + 1).toLowerCase() : trimmed.toLowerCase();
+      }
+      return trimmed.split(':')[0].toLowerCase();
+    })
+    .filter(Boolean);
+
+  return { parsed, hosts };
+}
+
+/**
+ * Validates that benchmark MongoDB & Redis targets are isolated, non-production,
+ * and explicitly authorized for destructive reset before any connection or cleanup runs.
+ */
+function validateBenchmarkTargets(env = process.env) {
+  if (env.NODE_ENV === 'production') {
+    throw new Error('SAFETY BLOCK: Refusing to run benchmark when NODE_ENV=production');
+  }
+
+  if (env.BENCHMARK_ALLOW_DESTRUCTIVE_RESET !== 'true') {
+    throw new Error(
+      'SAFETY BLOCK: BENCHMARK_ALLOW_DESTRUCTIVE_RESET=true is required before resetting benchmark data'
+    );
+  }
+
+  const allowRemote = env.BENCHMARK_ALLOW_REMOTE === 'true';
+  const mongoUri = env.BENCHMARK_MONGO_URI || DEFAULT_BENCHMARK_MONGO_URI;
+  const redisUrl = env.BENCHMARK_REDIS_URL || DEFAULT_BENCHMARK_REDIS_URL;
+
+  // 1. Validate MongoDB target
+  let mongoParsed;
+  let mongoHosts;
+  try {
+    ({ parsed: mongoParsed, hosts: mongoHosts } = extractHostsFromMongoUri(mongoUri));
+  } catch {
+    throw new Error('SAFETY BLOCK: Invalid BENCHMARK_MONGO_URI');
+  }
+
+  if (!['mongodb:', 'mongodb+srv:'].includes(mongoParsed.protocol)) {
+    throw new Error(`SAFETY BLOCK: Unsupported MongoDB protocol in ${sanitizeUri(mongoUri)}`);
+  }
+
+  const mongoDbName = mongoParsed.pathname.replace(/^\//, '');
+  if (mongoDbName !== REQUIRED_BENCHMARK_DB) {
+    throw new Error(
+      `SAFETY BLOCK: BENCHMARK_MONGO_URI database must be "${REQUIRED_BENCHMARK_DB}", got "${mongoDbName || '(none)'}"`
+    );
+  }
+
+  if (!allowRemote) {
+    if (mongoParsed.protocol === 'mongodb+srv:') {
+      throw new Error('SAFETY BLOCK: mongodb+srv:// remote hosts are rejected unless BENCHMARK_ALLOW_REMOTE=true');
+    }
+    if (mongoHosts.length === 0 || mongoHosts.some((h) => !LOOPBACK_HOSTS.has(h))) {
+      throw new Error(
+        `SAFETY BLOCK: BENCHMARK_MONGO_URI must target loopback host (localhost, 127.0.0.1, ::1), got ${mongoHosts.join(',')}`
+      );
+    }
+  }
+
+  // 2. Validate Redis target (dedicated benchmark DB 1; never DB 0 or production)
+  let redisParsed;
+  try {
+    redisParsed = new URL(redisUrl);
+  } catch {
+    throw new Error('SAFETY BLOCK: Invalid BENCHMARK_REDIS_URL');
+  }
+
+  if (!['redis:', 'rediss:'].includes(redisParsed.protocol)) {
+    throw new Error(`SAFETY BLOCK: Unsupported Redis protocol in ${sanitizeUri(redisUrl)}`);
+  }
+
+  const redisDb = redisParsed.pathname.replace(/^\//, '');
+  if (redisDb !== REQUIRED_REDIS_DB) {
+    throw new Error(
+      `SAFETY BLOCK: BENCHMARK_REDIS_URL must select dedicated benchmark DB ${REQUIRED_REDIS_DB}, got "${redisDb || '0'}"`
+    );
+  }
+
+  const redisHost = redisParsed.hostname.toLowerCase();
+  if (!allowRemote && !LOOPBACK_HOSTS.has(redisHost)) {
+    throw new Error(
+      `SAFETY BLOCK: BENCHMARK_REDIS_URL must target loopback host (localhost, 127.0.0.1, ::1), got "${redisHost}"`
+    );
+  }
+
+  return {
+    mongoUri,
+    redisUrl,
+    safeMongoUri: sanitizeUri(mongoUri),
+    safeRedisUrl: sanitizeUri(redisUrl),
+  };
+}
+
+/**
+ * Safely resets only validated benchmark MongoDB database and targeted Tomato Live Redis keys.
+ */
+async function cleanupBenchmarkData({ db, redis, env = process.env }) {
+  validateBenchmarkTargets(env);
+
+  await db.dropDatabase();
+
+  let deletedKeys = 0;
+  for (const pattern of REDIS_BENCHMARK_PATTERNS) {
+    if (!pattern.includes('*')) {
+      deletedKeys += await redis.del(pattern);
+      continue;
+    }
+
+    let cursor = '0';
+    do {
+      const [nextCursor, keys] = await redis.scan(cursor, 'MATCH', pattern, 'COUNT', 500);
+      cursor = nextCursor;
+      if (keys.length > 0) {
+        deletedKeys += await redis.del(...keys);
+      }
+    } while (cursor !== '0');
+  }
+
+  return { deletedKeys };
+}
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -144,11 +302,10 @@ function forceKillProcess(proc) {
   }
 }
 
-async function runForcedCrashRecoveryScenario({ childEnv, dispatchQueue, redis }) {
+async function runForcedCrashRecoveryScenario({ childEnv, dispatchQueue, redis, env = process.env }) {
   console.log('\n=== True Forced Worker Crash Recovery Scenario ===');
 
-  await mongoose.connection.db.dropDatabase();
-  await redis.flushdb();
+  await cleanupBenchmarkData({ db: mongoose.connection.db, redis, env });
   await Promise.all([
     User.syncIndexes(),
     Order.syncIndexes(),
@@ -241,7 +398,6 @@ async function runForcedCrashRecoveryScenario({ childEnv, dispatchQueue, redis }
       throw new Error(`Crash scenario READY transition failed: ${readyRes.status}`);
     }
 
-    // Wait until BullMQ Worker 1 has claimed the job and its state is ACTIVE
     let claimedJobId = null;
     const claimDeadline = Date.now() + 10_000;
     while (Date.now() < claimDeadline) {
@@ -260,7 +416,9 @@ async function runForcedCrashRecoveryScenario({ childEnv, dispatchQueue, redis }
       throw new Error('CrashWorker-1 never claimed dispatch-order job in ACTIVE state');
     }
 
-    console.log(`[CrashTest] Confirmed job ${claimedJobId} is ACTIVE on Worker 1 (PID ${worker1Proc.child.pid}). Force-killing Worker 1...`);
+    console.log(
+      `[CrashTest] Confirmed job ${claimedJobId} is ACTIVE on Worker 1 (PID ${worker1Proc.child.pid}). Force-killing Worker 1...`
+    );
     forceKillProcess(worker1Proc);
     await new Promise((resolve) => {
       if (worker1Proc.child.exitCode !== null) return resolve();
@@ -268,13 +426,11 @@ async function runForcedCrashRecoveryScenario({ childEnv, dispatchQueue, redis }
       setTimeout(resolve, 2000);
     });
 
-    // Verify no offer was created yet by killed Worker 1
     const offersBeforeRecovery = await Offer.countDocuments({ orderId });
     if (offersBeforeRecovery !== 0) {
       throw new Error(`Expected 0 offers before Worker 2 recovery, found ${offersBeforeRecovery}`);
     }
 
-    // Start Worker 2 without crash delay and wait for BullMQ lock expiration & stalled recovery
     const recoveryStartMs = Date.now();
     worker2Proc = spawnProcess('CrashWorker-2', 'src/worker.js', {
       ...childEnv,
@@ -334,16 +490,15 @@ async function runForcedCrashRecoveryScenario({ childEnv, dispatchQueue, redis }
 }
 
 async function runBenchmark() {
-  if (process.env.NODE_ENV === 'production') {
-    throw new Error('Refusing to run destructive benchmark setup in production');
-  }
+  // Validate targets & explicit destructive permission BEFORE connecting or resetting anything
+  const { mongoUri, redisUrl, safeMongoUri, safeRedisUrl } = validateBenchmarkTargets(process.env);
 
   const benchmarkStartMs = Date.now();
   const childEnv = {
     NODE_ENV: 'development',
     PORT: String(BENCHMARK_PORT),
-    MONGO_URI: BENCHMARK_MONGO_URI,
-    REDIS_URL: BENCHMARK_REDIS_URL,
+    MONGO_URI: mongoUri,
+    REDIS_URL: redisUrl,
     JWT_SECRET,
     PAYMENT_WEBHOOK_SECRET: WEBHOOK_SECRET,
     ENABLE_EVAL_ACTORS: 'true',
@@ -355,16 +510,15 @@ async function runBenchmark() {
   };
 
   console.log('=== Tomato Live Dispatch Benchmark (100 Riders / 300 Orders / 120s) ===');
-  console.log(`Isolated MongoDB: ${BENCHMARK_MONGO_URI}`);
-  console.log(`Isolated Redis:   ${BENCHMARK_REDIS_URL}`);
+  console.log(`Isolated MongoDB: ${safeMongoUri}`);
+  console.log(`Isolated Redis:   ${safeRedisUrl} (dedicated benchmark DB 1)`);
   console.log(`API Port:         ${BENCHMARK_PORT}`);
 
-  await mongoose.connect(BENCHMARK_MONGO_URI, { serverSelectionTimeoutMS: 10_000 });
-  const redis = new Redis(BENCHMARK_REDIS_URL, { maxRetriesPerRequest: null });
+  await mongoose.connect(mongoUri, { serverSelectionTimeoutMS: 10_000 });
+  const redis = new Redis(redisUrl, { maxRetriesPerRequest: null });
   const dispatchQueue = new Queue('order-dispatch', { connection: redis });
 
-  await mongoose.connection.db.dropDatabase();
-  await redis.flushdb();
+  await cleanupBenchmarkData({ db: mongoose.connection.db, redis, env: process.env });
   await Promise.all([
     User.syncIndexes(),
     Order.syncIndexes(),
@@ -391,6 +545,13 @@ async function runBenchmark() {
       maxActiveOrders: 0,
       maxReservedOrders: 0,
       maxTotalOccupied: 0,
+    },
+    peakPerRiderOccupancy: {
+      maxActivePerRider: 0,
+      maxReservedPerRider: 0,
+      maxCombinedPerRider: 0,
+      riderCapacityAtPeak: RIDER_CAPACITY,
+      inExecutionCapacityViolationCount: 0,
     },
   };
 
@@ -436,7 +597,6 @@ async function runBenchmark() {
       lng: CITY_CENTER.lng + (Math.floor(idx / 10) - 5) * 0.003,
     }));
 
-    // Initial location push & verify actual Redis heartbeat keys
     await Promise.all(
       riderStates.map(async (r) => {
         const res = await apiRequest(`/api/riders/${r.id}/location`, {
@@ -478,7 +638,7 @@ async function runBenchmark() {
       }
     })();
 
-    // Monitor BullMQ queue depth & peak rider occupancy
+    // Monitor BullMQ queue depth, fleet occupancy, and per-rider peak occupancy
     const queueMonitorLoop = (async () => {
       while (keepMonitoringQueue) {
         try {
@@ -491,6 +651,26 @@ async function runBenchmark() {
                   _id: null,
                   totalActive: { $sum: '$activeOrderCount' },
                   totalReserved: { $sum: '$reservedOrderCount' },
+                  maxActivePerRider: { $max: '$activeOrderCount' },
+                  maxReservedPerRider: { $max: '$reservedOrderCount' },
+                  maxCombinedPerRider: {
+                    $max: { $add: ['$activeOrderCount', '$reservedOrderCount'] },
+                  },
+                  maxRiderCapacity: { $max: '$riderCapacity' },
+                  violationCount: {
+                    $sum: {
+                      $cond: [
+                        {
+                          $gt: [
+                            { $add: ['$activeOrderCount', '$reservedOrderCount'] },
+                            '$riderCapacity',
+                          ],
+                        },
+                        1,
+                        0,
+                      ],
+                    },
+                  },
                 },
               },
             ]),
@@ -500,8 +680,9 @@ async function runBenchmark() {
             metrics.maxQueueDepth = depth;
           }
           if (occupancyAgg[0]) {
-            const active = occupancyAgg[0].totalActive || 0;
-            const reserved = occupancyAgg[0].totalReserved || 0;
+            const agg = occupancyAgg[0];
+            const active = agg.totalActive || 0;
+            const reserved = agg.totalReserved || 0;
             const total = active + reserved;
             if (active > metrics.peakRiderOccupancy.maxActiveOrders) {
               metrics.peakRiderOccupancy.maxActiveOrders = active;
@@ -512,6 +693,20 @@ async function runBenchmark() {
             if (total > metrics.peakRiderOccupancy.maxTotalOccupied) {
               metrics.peakRiderOccupancy.maxTotalOccupied = total;
             }
+
+            if ((agg.maxActivePerRider || 0) > metrics.peakPerRiderOccupancy.maxActivePerRider) {
+              metrics.peakPerRiderOccupancy.maxActivePerRider = agg.maxActivePerRider || 0;
+            }
+            if ((agg.maxReservedPerRider || 0) > metrics.peakPerRiderOccupancy.maxReservedPerRider) {
+              metrics.peakPerRiderOccupancy.maxReservedPerRider = agg.maxReservedPerRider || 0;
+            }
+            if ((agg.maxCombinedPerRider || 0) > metrics.peakPerRiderOccupancy.maxCombinedPerRider) {
+              metrics.peakPerRiderOccupancy.maxCombinedPerRider = agg.maxCombinedPerRider || 0;
+              metrics.peakPerRiderOccupancy.riderCapacityAtPeak =
+                agg.maxRiderCapacity || RIDER_CAPACITY;
+            }
+            metrics.peakPerRiderOccupancy.inExecutionCapacityViolationCount +=
+              agg.violationCount || 0;
           }
         } catch {
           // ignore
@@ -676,7 +871,6 @@ async function runBenchmark() {
       }
       await Promise.all(wavePromises);
 
-      // Graceful restart check at order 150
       if (i === 150) {
         console.log('[Benchmark] Simulating graceful worker restart mid-load...');
         await stopProcess(workerProc);
@@ -698,7 +892,6 @@ async function runBenchmark() {
       await sleep(1000);
     }
 
-    // Snapshot actual Redis heartbeats before stopping heartbeat loop
     const heartbeatKeys = await redis.keys('rider:heartbeat:*');
     const activeHeartbeatRiderIds = new Set(
       heartbeatKeys.map((k) => k.replace('rider:heartbeat:', ''))
@@ -743,7 +936,6 @@ async function runBenchmark() {
     const assignedOrdersDb = assignedOrdersDocs.length;
     const offersAcceptedDb = acceptedOffersDocs.length;
 
-    // Cross-check assignedRiderId matches ACCEPTED Offer riderId & no missing/inconsistent history
     const acceptedOfferByOrderId = new Map();
     for (const off of acceptedOffersDocs) {
       acceptedOfferByOrderId.set(off.orderId, off.riderId);
@@ -806,12 +998,10 @@ async function runBenchmark() {
       expiresAt: { $lt: new Date(Date.now() - 5000) },
     });
 
-    // Verify assigned riders had active Redis heartbeats
     const assignedWithoutRedisHeartbeat = assignedOrdersDocs.filter(
       (ord) => !activeHeartbeatRiderIds.has(ord.assignedRiderId)
     ).length;
 
-    // Strengthened READY-order check: verify outbox & queue state for any READY unassigned order
     const readyUnassignedOrders = await Order.find({
       status: 'READY',
       assignedRiderId: null,
@@ -837,6 +1027,11 @@ async function runBenchmark() {
       }
     }
 
+    const perRiderCapacityNeverExceeded =
+      metrics.peakPerRiderOccupancy.inExecutionCapacityViolationCount === 0 &&
+      metrics.peakPerRiderOccupancy.maxCombinedPerRider <=
+        metrics.peakPerRiderOccupancy.riderCapacityAtPeak;
+
     const invariants = {
       noOrderMultipleAcceptedOffers: multiAcceptedOffers.length === 0,
       noOrderMultiplePendingOffers: multiPendingOffers.length === 0,
@@ -844,6 +1039,7 @@ async function runBenchmark() {
       assignedCountMatchesAcceptedOffers: assignedOrdersDb === offersAcceptedDb,
       zeroDoubleAssignments: multiAcceptedOffers.length === 0,
       riderCapacityNeverExceeded: riderCapacityViolations === 0,
+      perRiderCapacityNeverExceededDuringExecution: perRiderCapacityNeverExceeded,
       noDeliveredOrderRetainsCapacity: deliveredUnarchivedCapacity === 0,
       noCancelledOrderHasPendingOffer: cancelledWithOffers.length === 0,
       noExpiredOfferStuckPending: stalePendingExpiredOffers === 0,
@@ -876,10 +1072,11 @@ async function runBenchmark() {
         expired: offersExpiredDb,
         pending: offersPendingDb,
       },
-      peakRiderOccupancy: {
+      peakFleetOccupancy: {
         ...metrics.peakRiderOccupancy,
         maxFleetCapacity: NUM_RIDERS * RIDER_CAPACITY,
       },
+      peakPerRiderOccupancy: metrics.peakPerRiderOccupancy,
       latencyMs: {
         dispatchP50: percentile(dispatchLatencies, 50),
         dispatchP95: percentile(dispatchLatencies, 95),
@@ -897,6 +1094,8 @@ async function runBenchmark() {
         doubleAssignmentCount: multiAcceptedOffers.length,
         mismatchedAcceptedOfferCount,
         riderCapacityViolations,
+        inExecutionCapacityViolationCount:
+          metrics.peakPerRiderOccupancy.inExecutionCapacityViolationCount,
         assignedWithoutRedisHeartbeat,
         lostReadyOrders,
         ...invariants,
@@ -911,8 +1110,12 @@ async function runBenchmark() {
       throw new Error(`Benchmark invariant or window check failed: ${JSON.stringify(invariants)}`);
     }
 
-    // Run dedicated Task 5 forced worker crash recovery scenario
-    await runForcedCrashRecoveryScenario({ childEnv, dispatchQueue, redis });
+    await runForcedCrashRecoveryScenario({
+      childEnv,
+      dispatchQueue,
+      redis,
+      env: process.env,
+    });
 
     console.log('\n[PASS] 300-order benchmark AND true forced worker crash recovery verified.');
   } finally {
@@ -927,7 +1130,18 @@ async function runBenchmark() {
   }
 }
 
-runBenchmark().catch((err) => {
-  console.error('[Benchmark] FAILED:', err);
-  process.exit(1);
-});
+if (require.main === module) {
+  runBenchmark().catch((err) => {
+    console.error('[Benchmark] FAILED:', err);
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  REQUIRED_BENCHMARK_DB,
+  REQUIRED_REDIS_DB,
+  REDIS_BENCHMARK_PATTERNS,
+  sanitizeUri,
+  validateBenchmarkTargets,
+  cleanupBenchmarkData,
+};
