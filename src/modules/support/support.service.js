@@ -1,6 +1,6 @@
 const { z } = require('zod');
 const env = require('../../config/env');
-const { Order, ORDER_STATUSES } = require('../../models/Order');
+const { Order } = require('../../models/Order');
 const { AppError } = require('../../middleware/errorHandler');
 const aiProvider = require('./aiProvider.service');
 const supportTools = require('./supportTools.service');
@@ -79,6 +79,25 @@ const TOOL_DATA_SOURCE_MAP = {
   classifyDelay: 'delay_classification',
 };
 
+const ALLOWED_TONES = ['reassuring', 'informative', 'apologetic'];
+const ALLOWED_TEMPLATES = [
+  'STATUS_OVERVIEW',
+  'AWAITING_PAYMENT_ACTION',
+  'PREPARATION_UPDATE',
+  'DISPATCH_IN_PROGRESS',
+  'PICKUP_EN_ROUTE',
+  'DELIVERY_EN_ROUTE',
+  'LOCATION_UNAVAILABLE',
+  'INSUFFICIENT_DATA',
+];
+
+const llmStructuredResponseSchema = z
+  .object({
+    tone: z.enum(ALLOWED_TONES).default('informative'),
+    template: z.enum(ALLOWED_TEMPLATES),
+  })
+  .strict();
+
 const toolCallIdSchema = z.string().min(1).max(200);
 const toolArgsSchema = z.object({ orderId: z.string().min(1) }).strict();
 
@@ -98,15 +117,10 @@ function buildSystemPrompt(orderId, verifiedContext) {
     `You may ONLY inspect and answer about orderId "${orderId}".`,
     'Authoritative backend facts retrieved for this request:',
     JSON.stringify(verifiedContext),
-    'You may also call backend tools if additional details are needed.',
-    'STRICT ANTI-HALLUCINATION RULES:',
-    '- NEVER invent order status, rider identity, rider coordinates, delivery ETA, payment status, or delay reasons.',
-    '- Only state facts present in the verified backend data above or returned by tools.',
-    '- If READY with an assigned rider, clearly distinguish pickup ETA to the restaurant from customer delivery ETA.',
-    '- If no rider is assigned, state clearly that a rider has not yet been assigned.',
-    '- If rider location is stale or unavailable, state clearly that the rider location is unavailable and you cannot provide a reliable live distance/ETA.',
-    '- If delay classification returns UNKNOWN_OR_INSUFFICIENT_DATA, state clearly that there is insufficient data to determine the delay reason.',
-    '- Keep your answer concise, helpful, and strictly grounded in tool outputs.',
+    'You may call backend tools if additional details are needed.',
+    'When ready to respond, reply ONLY with a valid JSON object matching:',
+    '{"tone":"reassuring|informative|apologetic","template":"STATUS_OVERVIEW|AWAITING_PAYMENT_ACTION|PREPARATION_UPDATE|DISPATCH_IN_PROGRESS|PICKUP_EN_ROUTE|DELIVERY_EN_ROUTE|LOCATION_UNAVAILABLE|INSUFFICIENT_DATA"}',
+    'Do not include any extra fields or free-text claims.',
   ].join('\n');
 }
 
@@ -218,6 +232,86 @@ async function gatherMandatoryContext(orderId, message) {
   return { context, dataSources, classification };
 }
 
+function selectDefaultTemplate({ orderDetails, riderLocation, classification }) {
+  if (classification && !classification.sufficientData) {
+    return 'INSUFFICIENT_DATA';
+  }
+  if (orderDetails.status === 'PLACED' && orderDetails.paymentStatus !== 'SUCCEEDED') {
+    return 'AWAITING_PAYMENT_ACTION';
+  }
+  if (
+    (orderDetails.status === 'PLACED' && orderDetails.paymentStatus === 'SUCCEEDED') ||
+    orderDetails.status === 'ACCEPTED'
+  ) {
+    return 'PREPARATION_UPDATE';
+  }
+  if (orderDetails.status === 'READY' && !orderDetails.assignedRiderId) {
+    return 'DISPATCH_IN_PROGRESS';
+  }
+  if (orderDetails.assignedRiderId && riderLocation && !riderLocation.available) {
+    return 'LOCATION_UNAVAILABLE';
+  }
+  if (orderDetails.status === 'READY' && orderDetails.assignedRiderId) {
+    return 'PICKUP_EN_ROUTE';
+  }
+  if (orderDetails.status === 'PICKED_UP' && orderDetails.assignedRiderId) {
+    return 'DELIVERY_EN_ROUTE';
+  }
+  return 'STATUS_OVERVIEW';
+}
+
+function isTemplateAllowedForFacts(template, { orderDetails, riderLocation, classification }) {
+  switch (template) {
+    case 'STATUS_OVERVIEW':
+      return true;
+    case 'AWAITING_PAYMENT_ACTION':
+      return orderDetails.status === 'PLACED' && orderDetails.paymentStatus !== 'SUCCEEDED';
+    case 'PREPARATION_UPDATE':
+      return (
+        (orderDetails.status === 'PLACED' && orderDetails.paymentStatus === 'SUCCEEDED') ||
+        orderDetails.status === 'ACCEPTED'
+      );
+    case 'DISPATCH_IN_PROGRESS':
+      return orderDetails.status === 'READY' && !orderDetails.assignedRiderId;
+    case 'PICKUP_EN_ROUTE':
+      return orderDetails.status === 'READY' && Boolean(orderDetails.assignedRiderId);
+    case 'DELIVERY_EN_ROUTE':
+      return orderDetails.status === 'PICKED_UP' && Boolean(orderDetails.assignedRiderId);
+    case 'LOCATION_UNAVAILABLE':
+      return Boolean(orderDetails.assignedRiderId) && Boolean(riderLocation && !riderLocation.available);
+    case 'INSUFFICIENT_DATA':
+      return Boolean(classification && !classification.sufficientData);
+    default:
+      return false;
+  }
+}
+
+function renderConversationalLead(tone, template) {
+  const tonePrefix =
+    tone === 'apologetic'
+      ? 'Sorry for the wait.'
+      : tone === 'reassuring'
+        ? 'Here is the latest update on your order.'
+        : 'Order update:';
+
+  const templateGuidance = {
+    STATUS_OVERVIEW: 'Here are the current details from our system.',
+    AWAITING_PAYMENT_ACTION:
+      'Please complete your payment so the restaurant can accept and prepare your order.',
+    PREPARATION_UPDATE: 'Your order is currently with the restaurant.',
+    DISPATCH_IN_PROGRESS:
+      'Your restaurant has marked the order ready, and a delivery rider has not yet been assigned while our system searches for an available rider.',
+    PICKUP_EN_ROUTE: 'A rider has been assigned and is heading to the restaurant for pickup.',
+    DELIVERY_EN_ROUTE: 'Your rider has picked up the order and is on the way to your delivery location.',
+    LOCATION_UNAVAILABLE:
+      'Your rider is assigned, though live location is currently unavailable so a reliable live distance cannot be provided.',
+    INSUFFICIENT_DATA:
+      'There is currently insufficient operational data to determine a specific delay reason.',
+  };
+
+  return `${tonePrefix} ${templateGuidance[template] || templateGuidance.STATUS_OVERVIEW}`;
+}
+
 function buildFactualSummary({ orderDetails, riderLocation, classification }) {
   const parts = [
     `Order ${orderDetails.orderId} is currently ${orderDetails.status} (payment: ${orderDetails.paymentStatus}).`,
@@ -256,50 +350,27 @@ function buildFactualSummary({ orderDetails, riderLocation, classification }) {
   return parts.join(' ');
 }
 
-function hasFactualContradiction(llmText, { orderDetails, riderLocation }) {
-  // 1. Check if LLM mentions a different order status keyword
-  const upper = llmText.toUpperCase();
-  for (const status of ORDER_STATUSES) {
-    const regex = new RegExp(`\\b${status}\\b`);
-    if (regex.test(upper) && status !== orderDetails.status) {
-      return true;
-    }
+function parseLlmTemplateSelection(rawContent, authoritativeFacts) {
+  const fallbackTemplate = selectDefaultTemplate(authoritativeFacts);
+  if (typeof rawContent !== 'string' || !rawContent.trim()) {
+    return { tone: 'informative', template: fallbackTemplate };
   }
 
-  // 2. Check if LLM invents coordinates when rider location is unavailable or doesn't match
-  const coordMatches = llmText.match(/-?\d{1,3}\.\d{3,}/g) || [];
-  if (coordMatches.length > 0) {
-    if (!riderLocation || !riderLocation.available || !riderLocation.location) {
-      return true;
+  try {
+    const parsed = JSON.parse(rawContent);
+    const validated = llmStructuredResponseSchema.safeParse(parsed);
+    if (!validated.success) {
+      return { tone: 'informative', template: fallbackTemplate };
     }
-    const { lat, lng } = riderLocation.location;
-    const allMatchKnown = coordMatches.every((numStr) => {
-      const val = Number.parseFloat(numStr);
-      return (
-        Math.abs(val - lat) < 0.01 ||
-        Math.abs(val - lng) < 0.01 ||
-        (riderLocation.eta?.available && Math.abs(val - riderLocation.eta.distanceKm) < 0.01)
-      );
-    });
-    if (!allMatchKnown) {
-      return true;
+    const { tone, template } = validated.data;
+    if (!isTemplateAllowedForFacts(template, authoritativeFacts)) {
+      return { tone, template: fallbackTemplate };
     }
+    return { tone, template };
+  } catch {
+    // Non-JSON or free-text LLM output is never appended directly; fall back to deterministic template
+    return { tone: 'informative', template: fallbackTemplate };
   }
-
-  // 3. Check if LLM invents an ETA duration when ETA is unavailable or mismatches
-  const etaMatches = [...llmText.matchAll(/\b(\d+)\s*(?:min|minute|minutes)\b/gi)];
-  if (etaMatches.length > 0) {
-    if (!riderLocation || !riderLocation.eta || !riderLocation.eta.available) {
-      return true;
-    }
-    const actualMinutes = riderLocation.eta.etaMinutes;
-    const anyMismatch = etaMatches.some((m) => Number.parseInt(m[1], 10) !== actualMinutes);
-    if (anyMismatch) {
-      return true;
-    }
-  }
-
-  return false;
 }
 
 async function askSupport({ orderId, message, user }, options = {}) {
@@ -346,9 +417,9 @@ async function askSupport({ orderId, message, user }, options = {}) {
     const toolCalls = Array.isArray(assistantMsg.tool_calls) ? assistantMsg.tool_calls : [];
 
     if (toolCalls.length === 0) {
-      const rawLlmAnswer =
+      const rawLlmContent =
         typeof assistantMsg.content === 'string' ? assistantMsg.content.trim() : '';
-      if (!rawLlmAnswer) {
+      if (!rawLlmContent) {
         throw new AppError('AI provider returned an empty answer', 502, 'AI_PROVIDER_ERROR');
       }
 
@@ -357,15 +428,14 @@ async function askSupport({ orderId, message, user }, options = {}) {
         riderLocation: context.riderLocation || null,
         classification,
       };
-      const factualSummary = buildFactualSummary(authoritativeFacts);
-      const contradicted = hasFactualContradiction(rawLlmAnswer, authoritativeFacts);
 
-      // Never allow LLM free-text to override or contradict verified backend facts
-      const answer = contradicted ? factualSummary : `${factualSummary} ${rawLlmAnswer}`;
+      const { tone, template } = parseLlmTemplateSelection(rawLlmContent, authoritativeFacts);
+      const lead = renderConversationalLead(tone, template);
+      const factualSummary = buildFactualSummary(authoritativeFacts);
 
       return {
         orderId,
-        answer,
+        answer: `${lead} ${factualSummary}`,
         classification,
         dataSources: Array.from(dataSources),
       };
@@ -423,6 +493,8 @@ async function askSupport({ orderId, message, user }, options = {}) {
 
 module.exports = {
   TOOL_DEFINITIONS,
+  ALLOWED_TONES,
+  ALLOWED_TEMPLATES,
   executeAuthorizedTool,
   askSupport,
 };
