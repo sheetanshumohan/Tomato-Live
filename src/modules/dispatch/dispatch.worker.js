@@ -33,6 +33,8 @@ function createDispatchWorker(options = {}) {
     {
       connection,
       concurrency,
+      lockDuration: options.lockDuration ?? 15000,
+      stalledInterval: options.stalledInterval ?? 10000,
     }
   );
 

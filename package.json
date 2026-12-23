@@ -9,7 +9,8 @@
     "worker": "node src/worker.js",
     "worker:dev": "nodemon src/worker.js",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "benchmark:dispatch": "node scripts/dispatch-benchmark.js"
   },
   "keywords": [
     "tomato-live",
