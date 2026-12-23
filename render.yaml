@@ -68,7 +68,10 @@ services:
           name: tomato-live-redis
           property: connectionString
       - key: JWT_SECRET
-        sync: false
+        fromService:
+          name: tomato-live-api
+          type: web
+          envVarKey: JWT_SECRET
       - key: PAYMENT_WEBHOOK_SECRET
         sync: false
       - key: PAYMENT_WEBHOOK_TOLERANCE_SECONDS
