@@ -12,6 +12,12 @@ function createDispatchWorker(options = {}) {
     DISPATCH_QUEUE_NAME,
     async (job) => {
       if (job.name === 'dispatch-order') {
+        const crashTestDelayMs =
+          env.NODE_ENV !== 'production' ? Number(process.env.BENCHMARK_CRASH_DELAY_MS || 0) : 0;
+        if (crashTestDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, crashTestDelayMs));
+        }
+
         return dispatchService.dispatchOrder(job.data.orderId, {
           offerExpiryMs: job.data.offerExpiryMs,
           searchRadiusKm: job.data.searchRadiusKm,

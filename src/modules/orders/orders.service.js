@@ -135,7 +135,7 @@ async function claimIdempotencyKey(
             processingExpiresAt: new Date(Date.now() + processingTtlMs),
           },
         },
-        { new: true }
+        { returnDocument: 'after' }
       );
 
       if (reclaimed) {
@@ -250,7 +250,7 @@ async function createOrder(
             responseBody,
           },
         },
-        { new: true, session }
+        { returnDocument: 'after', session }
       );
 
       if (!completed) {
@@ -345,7 +345,7 @@ async function updateOrderStatus(orderId, nextStatus, reason, user) {
           $set: updateFields,
           $inc: { version: 1 },
         },
-        { new: true, session }
+        { returnDocument: 'after', session }
       );
 
       if (!updatedOrder) {
@@ -403,7 +403,7 @@ async function updateOrderStatus(orderId, nextStatus, reason, user) {
         const cancelledOffer = await Offer.findOneAndUpdate(
           { orderId, status: 'PENDING' },
           { $set: { status: 'CANCELLED' } },
-          { new: true, session }
+          { returnDocument: 'after', session }
         );
         if (cancelledOffer) {
           const decReserved = await User.updateOne(

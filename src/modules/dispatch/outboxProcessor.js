@@ -29,7 +29,7 @@ async function claimNextOutboxEvent({ workerId, leaseMs = env.OUTBOX_LEASE_MS } 
     },
     {
       sort: { createdAt: 1 },
-      new: true,
+      returnDocument: 'after',
     }
   );
 }
@@ -242,7 +242,7 @@ async function reconcileOrphanReadyOrders(options = {}) {
         dispatchGeneration: order.dispatchGeneration || 0,
       },
       { $inc: { dispatchGeneration: 1 } },
-      { new: true }
+      { returnDocument: 'after' }
     );
 
     if (!claimed) {
@@ -292,7 +292,7 @@ async function processTrackingOutboxOnce(options = {}) {
         },
         $inc: { attempts: 1 },
       },
-      { sort: { createdAt: 1 }, new: true }
+      { sort: { createdAt: 1 }, returnDocument: 'after' }
     );
 
     if (!event) break;

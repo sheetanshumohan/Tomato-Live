@@ -184,7 +184,7 @@ async function scheduleOfferExpiryJob(offer, options = {}) {
           $set: { expiryJobScheduledAt: null },
           $inc: { expiryJobGeneration: 1 },
         },
-        { new: true }
+        { returnDocument: 'after' }
       );
       return claimed ? claimed.expiryJobGeneration : null;
     },
@@ -286,7 +286,7 @@ async function scheduleNextDispatchJob(expiredOffer, options = {}) {
           $set: { nextDispatchScheduledAt: null },
           $inc: { nextDispatchGeneration: 1 },
         },
-        { new: true }
+        { returnDocument: 'after' }
       );
       return claimed ? claimed.nextDispatchGeneration : null;
     },
@@ -369,7 +369,7 @@ async function dispatchOrder(orderId, options = {}) {
               assignedRiderId: null,
             },
             { $inc: { version: 1 } },
-            { new: true, session }
+            { returnDocument: 'after', session }
           );
 
           if (!lockedOrder) {
@@ -387,7 +387,7 @@ async function dispatchOrder(orderId, options = {}) {
               },
             },
             { $inc: { reservedOrderCount: 1 } },
-            { new: true, session }
+            { returnDocument: 'after', session }
           );
 
           if (!reservedRider) {
@@ -503,7 +503,7 @@ async function acceptOffer(riderId, offerId) {
           expiresAt: { $gt: now },
         },
         { $set: { status: 'ACCEPTED' } },
-        { new: true, session }
+        { returnDocument: 'after', session }
       );
 
       if (!acceptedOffer) {
@@ -526,7 +526,7 @@ async function acceptOffer(riderId, offerId) {
           $set: { assignedRiderId: riderId },
           $inc: { version: 1 },
         },
-        { new: true, session }
+        { returnDocument: 'after', session }
       );
 
       if (!assignedOrder) {
@@ -541,7 +541,7 @@ async function acceptOffer(riderId, offerId) {
         {
           $inc: { reservedOrderCount: -1, activeOrderCount: 1 },
         },
-        { new: true, session }
+        { returnDocument: 'after', session }
       );
 
       if (!updatedRider) {
@@ -614,7 +614,7 @@ async function expireOffer(offerId, options = {}) {
           expiresAt: { $lte: now },
         },
         { $set: { status: 'EXPIRED' } },
-        { new: true, session }
+        { returnDocument: 'after', session }
       );
 
       if (!expiredOffer) {

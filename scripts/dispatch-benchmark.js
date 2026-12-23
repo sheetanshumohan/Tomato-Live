@@ -1,6 +1,6 @@
 /* eslint-disable no-console */
 const crypto = require('crypto');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const mongoose = require('mongoose');
 const Redis = require('ioredis');
 const { Queue } = require('bullmq');
@@ -119,14 +119,217 @@ function spawnProcess(name, scriptPath, extraEnv) {
 }
 
 async function stopProcess(proc) {
-  if (!proc || !proc.child || proc.child.killed) return;
+  if (!proc || !proc.child || proc.child.killed || proc.child.exitCode !== null) return;
   proc.child.kill('SIGINT');
   const exited = await Promise.race([
     new Promise((resolve) => proc.child.once('exit', () => resolve(true))),
     sleep(5000).then(() => false),
   ]);
   if (!exited) {
-    proc.child.kill('SIGKILL');
+    forceKillProcess(proc);
+  }
+}
+
+function forceKillProcess(proc) {
+  if (!proc || !proc.child || !proc.child.pid || proc.child.exitCode !== null) return;
+  const pid = proc.child.pid;
+  if (process.platform === 'win32') {
+    try {
+      execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' });
+    } catch {
+      proc.child.kill('SIGKILL');
+    }
+  } else {
+    process.kill(pid, 'SIGKILL');
+  }
+}
+
+async function runForcedCrashRecoveryScenario({ childEnv, dispatchQueue, redis }) {
+  console.log('\n=== True Forced Worker Crash Recovery Scenario ===');
+
+  await mongoose.connection.db.dropDatabase();
+  await redis.flushdb();
+  await Promise.all([
+    User.syncIndexes(),
+    Order.syncIndexes(),
+    Offer.syncIndexes(),
+    OutboxEvent.syncIndexes(),
+  ]);
+
+  let apiProc = null;
+  let worker1Proc = null;
+  let worker2Proc = null;
+
+  try {
+    apiProc = spawnProcess('CrashAPI', 'src/server.js', childEnv);
+    worker1Proc = spawnProcess('CrashWorker-1', 'src/worker.js', {
+      ...childEnv,
+      BENCHMARK_CRASH_DELAY_MS: '6000',
+    });
+
+    await waitForHealth();
+
+    const seedRes = await apiRequest('/api/eval/actors', {
+      method: 'POST',
+      body: {
+        riders: 1,
+        restaurants: 1,
+        customers: 1,
+        near: CITY_CENTER,
+        rider_capacity: RIDER_CAPACITY,
+      },
+    });
+    if (!seedRes.ok) {
+      throw new Error(`Crash scenario seed failed: ${seedRes.status}`);
+    }
+
+    const rider = seedRes.json.riders[0];
+    const restaurant = seedRes.json.restaurants[0];
+    const customer = seedRes.json.customers[0];
+
+    const locRes = await apiRequest(`/api/riders/${rider.id}/location`, {
+      method: 'POST',
+      token: rider.token,
+      body: { lat: CITY_CENTER.lat, lng: CITY_CENTER.lng },
+    });
+    if (!locRes.ok) {
+      throw new Error(`Crash scenario rider location failed: ${locRes.status}`);
+    }
+
+    const orderRes = await apiRequest('/api/orders', {
+      method: 'POST',
+      token: customer.token,
+      headers: { 'Idempotency-Key': `crash-test-${crypto.randomUUID()}` },
+      body: {
+        restaurantId: restaurant.id,
+        items: [{ name: 'Crash Recovery Meal', quantity: 1, price: 250 }],
+        deliveryLocation: { lat: CITY_CENTER.lat + 0.002, lng: CITY_CENTER.lng + 0.002 },
+      },
+    });
+    if (!orderRes.ok) {
+      throw new Error(`Crash scenario order creation failed: ${orderRes.status}`);
+    }
+
+    const orderId = orderRes.json.id;
+    const total = orderRes.json.total;
+
+    const webhookBody = JSON.stringify({
+      id: `evt-crash-${crypto.randomUUID()}`,
+      type: 'payment.succeeded',
+      data: { order_id: orderId, amount: total },
+    });
+    const payRes = await apiRequest('/api/payments/webhook', {
+      method: 'POST',
+      headers: { 'X-Signature': signWebhook(webhookBody, Math.floor(Date.now() / 1000)) },
+      body: webhookBody,
+    });
+    if (!payRes.ok) {
+      throw new Error(`Crash scenario payment failed: ${payRes.status}`);
+    }
+
+    await apiRequest(`/api/orders/${orderId}/status`, {
+      method: 'POST',
+      token: restaurant.token,
+      body: { status: 'ACCEPTED' },
+    });
+    const readyRes = await apiRequest(`/api/orders/${orderId}/status`, {
+      method: 'POST',
+      token: restaurant.token,
+      body: { status: 'READY' },
+    });
+    if (!readyRes.ok) {
+      throw new Error(`Crash scenario READY transition failed: ${readyRes.status}`);
+    }
+
+    // Wait until BullMQ Worker 1 has claimed the job and its state is ACTIVE
+    let claimedJobId = null;
+    const claimDeadline = Date.now() + 10_000;
+    while (Date.now() < claimDeadline) {
+      const activeJobs = await dispatchQueue.getJobs(['active']);
+      const targetJob = activeJobs.find(
+        (j) => j && j.name === 'dispatch-order' && j.data?.orderId === orderId
+      );
+      if (targetJob) {
+        claimedJobId = targetJob.id;
+        break;
+      }
+      await sleep(100);
+    }
+
+    if (!claimedJobId) {
+      throw new Error('CrashWorker-1 never claimed dispatch-order job in ACTIVE state');
+    }
+
+    console.log(`[CrashTest] Confirmed job ${claimedJobId} is ACTIVE on Worker 1 (PID ${worker1Proc.child.pid}). Force-killing Worker 1...`);
+    forceKillProcess(worker1Proc);
+    await new Promise((resolve) => {
+      if (worker1Proc.child.exitCode !== null) return resolve();
+      worker1Proc.child.once('exit', resolve);
+      setTimeout(resolve, 2000);
+    });
+
+    // Verify no offer was created yet by killed Worker 1
+    const offersBeforeRecovery = await Offer.countDocuments({ orderId });
+    if (offersBeforeRecovery !== 0) {
+      throw new Error(`Expected 0 offers before Worker 2 recovery, found ${offersBeforeRecovery}`);
+    }
+
+    // Start Worker 2 without crash delay and wait for BullMQ lock expiration & stalled recovery
+    const recoveryStartMs = Date.now();
+    worker2Proc = spawnProcess('CrashWorker-2', 'src/worker.js', {
+      ...childEnv,
+      BENCHMARK_CRASH_DELAY_MS: '0',
+    });
+
+    let recoveredOffer = null;
+    const recoveryDeadline = Date.now() + 35_000;
+    while (Date.now() < recoveryDeadline) {
+      recoveredOffer = await Offer.findOne({ orderId, status: { $in: ['PENDING', 'ACCEPTED'] } }).lean();
+      if (recoveredOffer) break;
+      await sleep(300);
+    }
+
+    if (!recoveredOffer) {
+      throw new Error('Worker 2 failed to recover abandoned ACTIVE dispatch job within 35s');
+    }
+
+    const recoveryDurationMs = Date.now() - recoveryStartMs;
+    const allOffers = await Offer.find({ orderId }).lean();
+    const riderDoc = await User.findOne({ id: rider.id }).lean();
+
+    const crashAssertions = {
+      jobClaimedActiveBeforeKill: Boolean(claimedJobId),
+      zeroOffersBeforeKill: offersBeforeRecovery === 0,
+      exactlyOneValidOfferAfterRecovery:
+        allOffers.length === 1 && ['PENDING', 'ACCEPTED'].includes(allOffers[0].status),
+      riderReservedAndActiveConsistent:
+        riderDoc.reservedOrderCount === 1 &&
+        riderDoc.activeOrderCount === 0 &&
+        riderDoc.reservedOrderCount + riderDoc.activeOrderCount <= riderDoc.riderCapacity,
+      noDuplicateAssignment: allOffers.filter((o) => o.status === 'ACCEPTED').length <= 1,
+    };
+
+    const crashReport = {
+      orderId,
+      claimedJobId,
+      recoveryDurationMs,
+      recoveredOfferId: recoveredOffer.offerId,
+      recoveredOfferStatus: recoveredOffer.status,
+      riderReservedOrderCount: riderDoc.reservedOrderCount,
+      riderActiveOrderCount: riderDoc.activeOrderCount,
+      assertions: crashAssertions,
+    };
+
+    console.log('[CrashTest] Result:', JSON.stringify(crashReport, null, 2));
+    if (!Object.values(crashAssertions).every(Boolean)) {
+      throw new Error(`Forced crash recovery assertions failed: ${JSON.stringify(crashAssertions)}`);
+    }
+
+    return crashReport;
+  } finally {
+    await stopProcess(worker2Proc).catch(() => {});
+    forceKillProcess(worker1Proc);
+    await stopProcess(apiProc).catch(() => {});
   }
 }
 
@@ -156,15 +359,12 @@ async function runBenchmark() {
   console.log(`Isolated Redis:   ${BENCHMARK_REDIS_URL}`);
   console.log(`API Port:         ${BENCHMARK_PORT}`);
 
-  // Connect directly for isolated pre-cleanup & post-invariant verification
   await mongoose.connect(BENCHMARK_MONGO_URI, { serverSelectionTimeoutMS: 10_000 });
   const redis = new Redis(BENCHMARK_REDIS_URL, { maxRetriesPerRequest: null });
   const dispatchQueue = new Queue('order-dispatch', { connection: redis });
 
-  // Clean isolated benchmark DB and Redis DB 1
   await mongoose.connection.db.dropDatabase();
   await redis.flushdb();
-  // Ensure indexes exist cleanly before load
   await Promise.all([
     User.syncIndexes(),
     Order.syncIndexes(),
@@ -187,25 +387,28 @@ async function runBenchmark() {
     deliveriesTriggered: 0,
     maxQueueDepth: 0,
     workerRestarts: 0,
+    peakRiderOccupancy: {
+      maxActiveOrders: 0,
+      maxReservedOrders: 0,
+      maxTotalOccupied: 0,
+    },
   };
 
   const readyTimestampByOrderId = new Map();
   const orderActorsMap = new Map();
-  const onlineRiderIds = new Set();
+  const heartbeatVerifiedRiderIds = new Set();
 
   let keepRunningHeartbeats = true;
   let keepPollingOffers = true;
   let keepMonitoringQueue = true;
 
   try {
-    // Start independent API and Worker processes
     apiProc = spawnProcess('API', 'src/server.js', childEnv);
     workerProc = spawnProcess('Worker', 'src/worker.js', childEnv);
 
     await waitForHealth();
     console.log('[Benchmark] Independent API and Worker processes are healthy.');
 
-    // Seed 100 riders, 10 restaurants, 50 customers via POST /api/eval/actors
     const seedRes = await apiRequest('/api/eval/actors', {
       method: 'POST',
       body: {
@@ -227,14 +430,13 @@ async function runBenchmark() {
       `[Benchmark] Seeded ${riders.length} riders (cap=${RIDER_CAPACITY}), ${restaurants.length} restaurants, ${customers.length} customers.`
     );
 
-    // Assign deterministic city coordinates to riders
     const riderStates = riders.map((r, idx) => ({
       ...r,
       lat: CITY_CENTER.lat + ((idx % 10) - 5) * 0.003,
       lng: CITY_CENTER.lng + (Math.floor(idx / 10) - 5) * 0.003,
     }));
 
-    // Initial location push for all 100 riders so all are online before dispatch
+    // Initial location push & verify actual Redis heartbeat keys
     await Promise.all(
       riderStates.map(async (r) => {
         const res = await apiRequest(`/api/riders/${r.id}/location`, {
@@ -243,12 +445,16 @@ async function runBenchmark() {
           body: { lat: r.lat, lng: r.lng },
         });
         apiLatencies.push(res.elapsedMs);
-        if (res.ok) onlineRiderIds.add(r.id);
+        if (res.ok) {
+          const hb = await redis.get(`rider:heartbeat:${r.id}`);
+          if (hb) heartbeatVerifiedRiderIds.add(r.id);
+        }
       })
     );
-    console.log(`[Benchmark] Initialized ${onlineRiderIds.size} online riders in Redis GEO.`);
+    console.log(
+      `[Benchmark] Initialized ${heartbeatVerifiedRiderIds.size} online riders verified via Redis heartbeat.`
+    );
 
-    // Background loop: send rider GPS updates every 5 seconds
     const heartbeatLoop = (async () => {
       while (keepRunningHeartbeats) {
         await sleep(5000);
@@ -272,26 +478,50 @@ async function runBenchmark() {
       }
     })();
 
-    // Background loop: monitor BullMQ queue depth
+    // Monitor BullMQ queue depth & peak rider occupancy
     const queueMonitorLoop = (async () => {
       while (keepMonitoringQueue) {
         try {
-          const counts = await dispatchQueue.getJobCounts('waiting', 'active', 'delayed', 'failed');
+          const [counts, occupancyAgg] = await Promise.all([
+            dispatchQueue.getJobCounts('waiting', 'active', 'delayed', 'failed'),
+            User.aggregate([
+              { $match: { role: 'rider' } },
+              {
+                $group: {
+                  _id: null,
+                  totalActive: { $sum: '$activeOrderCount' },
+                  totalReserved: { $sum: '$reservedOrderCount' },
+                },
+              },
+            ]),
+          ]);
           const depth = (counts.waiting || 0) + (counts.active || 0) + (counts.delayed || 0);
           if (depth > metrics.maxQueueDepth) {
             metrics.maxQueueDepth = depth;
           }
+          if (occupancyAgg[0]) {
+            const active = occupancyAgg[0].totalActive || 0;
+            const reserved = occupancyAgg[0].totalReserved || 0;
+            const total = active + reserved;
+            if (active > metrics.peakRiderOccupancy.maxActiveOrders) {
+              metrics.peakRiderOccupancy.maxActiveOrders = active;
+            }
+            if (reserved > metrics.peakRiderOccupancy.maxReservedOrders) {
+              metrics.peakRiderOccupancy.maxReservedOrders = reserved;
+            }
+            if (total > metrics.peakRiderOccupancy.maxTotalOccupied) {
+              metrics.peakRiderOccupancy.maxTotalOccupied = total;
+            }
+          }
         } catch {
           // ignore
         }
-        await sleep(300);
+        await sleep(250);
       }
     })();
 
-    // Track orders already being fulfilled by rider simulation
     const handledOrders = new Set();
 
-    // Background loop: riders poll GET /api/riders/:id/offers, accept, pick up, deliver
     const riderOfferLoop = (async () => {
       while (keepPollingOffers) {
         const batchSize = 25;
@@ -325,7 +555,6 @@ async function runBenchmark() {
                       dispatchLatencies.push(Date.now() - readyAt);
                     }
 
-                    // Simulate pickup and delivery asynchronously to free rider capacity
                     const orderCtx = orderActorsMap.get(offer.order_id);
                     if (orderCtx) {
                       (async () => {
@@ -367,7 +596,6 @@ async function runBenchmark() {
       }
     })();
 
-    // Submit 300 orders over controlled waves so the workload completes well within 120s
     const WAVE_SIZE = 15;
     for (let i = 0; i < NUM_ORDERS; i += WAVE_SIZE) {
       const waveEnd = Math.min(NUM_ORDERS, i + WAVE_SIZE);
@@ -403,7 +631,6 @@ async function runBenchmark() {
             const total = createRes.json.total;
             orderActorsMap.set(orderId, { customer, restaurant });
 
-            // Pay via webhook with valid HMAC-SHA256 signature
             const webhookPayload = JSON.stringify({
               id: `evt-bench-${idx}-${crypto.randomUUID()}`,
               type: 'payment.succeeded',
@@ -422,7 +649,6 @@ async function runBenchmark() {
               throw new Error(`Webhook failed: ${payRes.status} ${JSON.stringify(payRes.json)}`);
             }
 
-            // Restaurant ACCEPTED
             const acceptRes = await apiRequest(`/api/orders/${orderId}/status`, {
               method: 'POST',
               token: restaurant.token,
@@ -433,7 +659,6 @@ async function runBenchmark() {
               throw new Error(`Accept failed: ${acceptRes.status} ${JSON.stringify(acceptRes.json)}`);
             }
 
-            // Restaurant READY -> triggers async outbox + BullMQ dispatch
             const readyRes = await apiRequest(`/api/orders/${orderId}/status`, {
               method: 'POST',
               token: restaurant.token,
@@ -451,9 +676,9 @@ async function runBenchmark() {
       }
       await Promise.all(wavePromises);
 
-      // Mid-run worker restart resilience test at order 150
+      // Graceful restart check at order 150
       if (i === 150) {
-        console.log('[Benchmark] Simulating worker restart mid-load to verify crash recovery...');
+        console.log('[Benchmark] Simulating graceful worker restart mid-load...');
         await stopProcess(workerProc);
         workerProc = spawnProcess('Worker-2', 'src/worker.js', childEnv);
         metrics.workerRestarts += 1;
@@ -464,7 +689,6 @@ async function runBenchmark() {
 
     console.log('[Benchmark] All 300 orders submitted and marked READY. Waiting for dispatch & delivery drain...');
 
-    // Wait up to remaining 120s window for orders to be dispatched and delivered
     const drainDeadline = benchmarkStartMs + BENCHMARK_WINDOW_MS - 3000;
     while (Date.now() < drainDeadline) {
       const remaining = await Order.countDocuments({
@@ -474,45 +698,64 @@ async function runBenchmark() {
       await sleep(1000);
     }
 
-    // Stop simulation loops before running final persisted-state invariants
+    // Snapshot actual Redis heartbeats before stopping heartbeat loop
+    const heartbeatKeys = await redis.keys('rider:heartbeat:*');
+    const activeHeartbeatRiderIds = new Set(
+      heartbeatKeys.map((k) => k.replace('rider:heartbeat:', ''))
+    );
+
     keepRunningHeartbeats = false;
     keepPollingOffers = false;
     keepMonitoringQueue = false;
     await Promise.allSettled([heartbeatLoop, riderOfferLoop, queueMonitorLoop]);
 
-    // Give any in-flight HTTP/worker transactions 1.5s to settle
     await sleep(1500);
 
-    // Stop API and worker processes cleanly before inspecting final DB state
     await stopProcess(workerProc);
     await stopProcess(apiProc);
 
     const totalDurationSec = Number(((Date.now() - benchmarkStartMs) / 1000).toFixed(2));
 
-    // === PERSISTED MONGODB & QUEUE METRICS ===
     const [
       totalOrdersDb,
-      assignedOrdersDb,
+      assignedOrdersDocs,
       unassignedOrdersDb,
       deliveredOrdersDb,
       offersCreatedDb,
-      offersAcceptedDb,
+      acceptedOffersDocs,
       offersExpiredDb,
       offersPendingDb,
       queueCounts,
+      activeQueueJobs,
     ] = await Promise.all([
       Order.countDocuments({}),
-      Order.countDocuments({ assignedRiderId: { $ne: null } }),
+      Order.find({ assignedRiderId: { $ne: null } }).select('id assignedRiderId').lean(),
       Order.countDocuments({ assignedRiderId: null }),
       Order.countDocuments({ status: 'DELIVERED' }),
       Offer.countDocuments({}),
-      Offer.countDocuments({ status: 'ACCEPTED' }),
+      Offer.find({ status: 'ACCEPTED' }).select('orderId riderId').lean(),
       Offer.countDocuments({ status: 'EXPIRED' }),
       Offer.countDocuments({ status: 'PENDING' }),
       dispatchQueue.getJobCounts('waiting', 'active', 'delayed', 'completed', 'failed'),
+      dispatchQueue.getJobs(['waiting', 'active', 'delayed', 'prioritized']),
     ]);
 
-    // === TASK 4: VERIFY DISPATCH INVARIANTS AGAINST PERSISTED MONGODB ===
+    const assignedOrdersDb = assignedOrdersDocs.length;
+    const offersAcceptedDb = acceptedOffersDocs.length;
+
+    // Cross-check assignedRiderId matches ACCEPTED Offer riderId & no missing/inconsistent history
+    const acceptedOfferByOrderId = new Map();
+    for (const off of acceptedOffersDocs) {
+      acceptedOfferByOrderId.set(off.orderId, off.riderId);
+    }
+    let mismatchedAcceptedOfferCount = 0;
+    for (const ord of assignedOrdersDocs) {
+      const offerRiderId = acceptedOfferByOrderId.get(ord.id);
+      if (!offerRiderId || offerRiderId !== ord.assignedRiderId) {
+        mismatchedAcceptedOfferCount += 1;
+      }
+    }
+
     const multiAcceptedOffers = await Offer.aggregate([
       { $match: { status: 'ACCEPTED' } },
       { $group: { _id: '$orderId', count: { $sum: 1 } } },
@@ -563,35 +806,49 @@ async function runBenchmark() {
       expiresAt: { $lt: new Date(Date.now() - 5000) },
     });
 
-    const assignedToOfflineRiders = await Order.countDocuments({
-      assignedRiderId: { $nin: [null, ...Array.from(onlineRiderIds)] },
-    });
+    // Verify assigned riders had active Redis heartbeats
+    const assignedWithoutRedisHeartbeat = assignedOrdersDocs.filter(
+      (ord) => !activeHeartbeatRiderIds.has(ord.assignedRiderId)
+    ).length;
 
-    const readyUnassignedWithoutOutboxOrOffer = await Order.aggregate([
-      { $match: { status: 'READY', assignedRiderId: null } },
-      {
-        $lookup: {
-          from: 'offers',
-          let: { oid: '$id' },
-          pipeline: [
-            { $match: { $expr: { $and: [{ $eq: ['$orderId', '$$oid'] }, { $eq: ['$status', 'PENDING'] }] } } },
-          ],
-          as: 'pendingOffers',
-        },
-      },
-      { $match: { pendingOffers: { $size: 0 } } },
-    ]);
+    // Strengthened READY-order check: verify outbox & queue state for any READY unassigned order
+    const readyUnassignedOrders = await Order.find({
+      status: 'READY',
+      assignedRiderId: null,
+    }).lean();
+
+    const activeDispatchOrderIds = new Set(
+      activeQueueJobs
+        .filter((j) => j && j.name === 'dispatch-order' && j.data?.orderId)
+        .map((j) => j.data.orderId)
+    );
+
+    let lostReadyOrders = 0;
+    for (const ord of readyUnassignedOrders) {
+      const hasPendingOffer = await Offer.exists({ orderId: ord.id, status: 'PENDING' });
+      const hasPendingOutbox = await OutboxEvent.exists({
+        eventType: 'ORDER_READY',
+        aggregateId: ord.id,
+        status: { $in: ['PENDING', 'PROCESSING'] },
+      });
+      const hasQueueJob = activeDispatchOrderIds.has(ord.id);
+      if (!hasPendingOffer && !hasPendingOutbox && !hasQueueJob) {
+        lostReadyOrders += 1;
+      }
+    }
 
     const invariants = {
       noOrderMultipleAcceptedOffers: multiAcceptedOffers.length === 0,
       noOrderMultiplePendingOffers: multiPendingOffers.length === 0,
+      assignedRidersMatchAcceptedOffers: mismatchedAcceptedOfferCount === 0,
+      assignedCountMatchesAcceptedOffers: assignedOrdersDb === offersAcceptedDb,
       zeroDoubleAssignments: multiAcceptedOffers.length === 0,
       riderCapacityNeverExceeded: riderCapacityViolations === 0,
       noDeliveredOrderRetainsCapacity: deliveredUnarchivedCapacity === 0,
       noCancelledOrderHasPendingOffer: cancelledWithOffers.length === 0,
       noExpiredOfferStuckPending: stalePendingExpiredOffers === 0,
-      noOfflineRiderAssigned: assignedToOfflineRiders === 0,
-      noReadyOrderLostAfterWorkerRestart: readyUnassignedWithoutOutboxOrOffer.length === 0,
+      allAssignedRidersHaveRedisHeartbeat: assignedWithoutRedisHeartbeat === 0,
+      noReadyOrderLostAfterWorkerRestart: lostReadyOrders === 0,
     };
 
     const report = {
@@ -600,6 +857,7 @@ async function runBenchmark() {
         restaurants: NUM_RESTAURANTS,
         customers: NUM_CUSTOMERS,
         riderCapacity: RIDER_CAPACITY,
+        totalFleetCapacity: NUM_RIDERS * RIDER_CAPACITY,
       },
       durationSeconds: totalDurationSec,
       withinTwoMinuteWindow: totalDurationSec <= 120,
@@ -618,6 +876,10 @@ async function runBenchmark() {
         expired: offersExpiredDb,
         pending: offersPendingDb,
       },
+      peakRiderOccupancy: {
+        ...metrics.peakRiderOccupancy,
+        maxFleetCapacity: NUM_RIDERS * RIDER_CAPACITY,
+      },
       latencyMs: {
         dispatchP50: percentile(dispatchLatencies, 50),
         dispatchP95: percentile(dispatchLatencies, 95),
@@ -633,7 +895,10 @@ async function runBenchmark() {
       },
       invariants: {
         doubleAssignmentCount: multiAcceptedOffers.length,
+        mismatchedAcceptedOfferCount,
         riderCapacityViolations,
+        assignedWithoutRedisHeartbeat,
+        lostReadyOrders,
         ...invariants,
       },
     };
@@ -646,7 +911,10 @@ async function runBenchmark() {
       throw new Error(`Benchmark invariant or window check failed: ${JSON.stringify(invariants)}`);
     }
 
-    console.log('\n[PASS] All dispatch invariants verified with 0 double assignments and 0 capacity violations.');
+    // Run dedicated Task 5 forced worker crash recovery scenario
+    await runForcedCrashRecoveryScenario({ childEnv, dispatchQueue, redis });
+
+    console.log('\n[PASS] 300-order benchmark AND true forced worker crash recovery verified.');
   } finally {
     keepRunningHeartbeats = false;
     keepPollingOffers = false;
