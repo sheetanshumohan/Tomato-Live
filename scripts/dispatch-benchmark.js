@@ -53,28 +53,69 @@ function sanitizeUri(rawUri) {
   }
 }
 
-function extractHostsFromMongoUri(rawUri) {
-  const parsed = new URL(rawUri);
-  // Handle comma-separated replica set hosts by inspecting authority between @ (or //) and /
-  const withoutScheme = rawUri.replace(/^mongodb(\+srv)?:\/\//i, '');
-  const authorityAndRest = withoutScheme.split('/')[0];
-  const hostPortList = authorityAndRest.includes('@')
-    ? authorityAndRest.split('@').slice(1).join('@')
-    : authorityAndRest;
+const DEFAULT_MONGO_PORT = 27017;
 
-  const hosts = hostPortList
+function parseMongoEndpoint(entry, fallbackPort = DEFAULT_MONGO_PORT) {
+  if (!entry) return null;
+  if (typeof entry === 'object' && entry.host) {
+    const host = normalizeHostName(entry.host);
+    const port = Number(entry.port || fallbackPort);
+    if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) return null;
+    return { host, port, endpoint: `${host}:${port}` };
+  }
+
+  const trimmed = String(entry).trim().toLowerCase();
+  if (!trimmed) return null;
+
+  let host = '';
+  let port = fallbackPort;
+
+  if (trimmed.startsWith('[')) {
+    const endBracket = trimmed.indexOf(']');
+    if (endBracket === -1) return null;
+    host = trimmed.slice(0, endBracket + 1);
+    const rest = trimmed.slice(endBracket + 1);
+    if (rest.startsWith(':')) {
+      port = Number(rest.slice(1));
+    }
+  } else {
+    const colonCount = (trimmed.match(/:/g) || []).length;
+    if (colonCount > 1) {
+      // Bare IPv6 address without brackets (e.g. ::1)
+      host = `[${trimmed}]`;
+    } else if (colonCount === 1) {
+      const [h, p] = trimmed.split(':');
+      host = h;
+      port = p ? Number(p) : fallbackPort;
+    } else {
+      host = trimmed;
+    }
+  }
+
+  if (!host || !Number.isInteger(port) || port <= 0 || port > 65535) return null;
+  return { host, port, endpoint: `${host}:${port}` };
+}
+
+function extractEndpointsFromMongoUri(rawUri) {
+  // Node's WHATWG URL rejects comma-separated replica-set hosts in the authority,
+  // so parse the authority manually and use URL on a single-host form for protocol/pathname.
+  const schemeMatch = rawUri.match(/^(mongodb(?:\+srv)?):\/\/([^/?#]+)(\/[^?#]*)?(\?[^#]*)?$/i);
+  if (!schemeMatch) {
+    throw new Error('Invalid MongoDB URI');
+  }
+
+  const [, scheme, authority, pathname = '', search = ''] = schemeMatch;
+  const hostPortList = authority.includes('@')
+    ? authority.split('@').slice(1).join('@')
+    : authority;
+
+  const endpoints = hostPortList
     .split(',')
-    .map((entry) => {
-      const trimmed = entry.trim();
-      if (trimmed.startsWith('[')) {
-        const endBracket = trimmed.indexOf(']');
-        return endBracket !== -1 ? trimmed.slice(0, endBracket + 1).toLowerCase() : trimmed.toLowerCase();
-      }
-      return trimmed.split(':')[0].toLowerCase();
-    })
+    .map((entry) => parseMongoEndpoint(entry, DEFAULT_MONGO_PORT))
     .filter(Boolean);
 
-  return { parsed, hosts };
+  const parsed = new URL(`${scheme}://placeholder.local${pathname}${search}`);
+  return { parsed, endpoints };
 }
 
 /**
@@ -98,14 +139,20 @@ function validateBenchmarkTargets(env = process.env) {
 
   // 1. Validate MongoDB target
   let mongoParsed;
-  let mongoHosts;
+  let mongoEndpoints;
   try {
-    ({ parsed: mongoParsed, hosts: mongoHosts } = extractHostsFromMongoUri(mongoUri));
+    ({ parsed: mongoParsed, endpoints: mongoEndpoints } = extractEndpointsFromMongoUri(mongoUri));
   } catch {
     throw new Error('SAFETY BLOCK: Invalid BENCHMARK_MONGO_URI');
   }
 
-  if (!['mongodb:', 'mongodb+srv:'].includes(mongoParsed.protocol)) {
+  if (mongoParsed.protocol === 'mongodb+srv:') {
+    throw new Error(
+      'SAFETY BLOCK: mongodb+srv:// targets are rejected for destructive benchmark cleanup because static topology endpoints cannot be verified'
+    );
+  }
+
+  if (mongoParsed.protocol !== 'mongodb:') {
     throw new Error(`SAFETY BLOCK: Unsupported MongoDB protocol in ${sanitizeUri(mongoUri)}`);
   }
 
@@ -116,15 +163,14 @@ function validateBenchmarkTargets(env = process.env) {
     );
   }
 
-  if (!allowRemote) {
-    if (mongoParsed.protocol === 'mongodb+srv:') {
-      throw new Error('SAFETY BLOCK: mongodb+srv:// remote hosts are rejected unless BENCHMARK_ALLOW_REMOTE=true');
-    }
-    if (mongoHosts.length === 0 || mongoHosts.some((h) => !LOOPBACK_HOSTS.has(h))) {
-      throw new Error(
-        `SAFETY BLOCK: BENCHMARK_MONGO_URI must target loopback host (localhost, 127.0.0.1, ::1), got ${mongoHosts.join(',')}`
-      );
-    }
+  if (mongoEndpoints.length === 0) {
+    throw new Error('SAFETY BLOCK: BENCHMARK_MONGO_URI must specify at least one valid host[:port]');
+  }
+
+  if (!allowRemote && mongoEndpoints.some((e) => !LOOPBACK_HOSTS.has(e.host))) {
+    throw new Error(
+      `SAFETY BLOCK: BENCHMARK_MONGO_URI must target loopback host (localhost, 127.0.0.1, ::1), got ${mongoEndpoints.map((e) => e.endpoint).join(',')}`
+    );
   }
 
   // 2. Validate Redis target (dedicated benchmark DB 1; never DB 0 or production)
@@ -156,7 +202,8 @@ function validateBenchmarkTargets(env = process.env) {
   return {
     mongoUri,
     redisUrl,
-    mongoHosts,
+    mongoEndpoints,
+    mongoHosts: mongoEndpoints.map((e) => e.host),
     redisHost,
     redisPort: Number(redisParsed.port || 6379),
     allowRemote,
@@ -172,67 +219,68 @@ function normalizeHostName(host) {
     const end = trimmed.indexOf(']');
     return end !== -1 ? trimmed.slice(0, end + 1) : trimmed;
   }
+  const colonCount = (trimmed.match(/:/g) || []).length;
+  if (colonCount > 1) return `[${trimmed}]`;
   return trimmed.split(':')[0];
 }
 
-function extractConnectedMongoHosts(db) {
-  const hosts = new Set();
+function extractConnectedMongoEndpoints(db) {
+  const endpointMap = new Map();
   const client = db?.client;
 
   const servers = client?.topology?.description?.servers;
   if (servers && typeof servers.keys === 'function') {
     for (const addr of servers.keys()) {
-      const h = normalizeHostName(addr);
-      if (h) hosts.add(h);
+      const parsed = parseMongoEndpoint(addr, DEFAULT_MONGO_PORT);
+      if (parsed) endpointMap.set(parsed.endpoint, parsed);
     }
   }
 
   const optionHosts = client?.options?.hosts || client?.s?.options?.hosts;
   if (Array.isArray(optionHosts)) {
     for (const entry of optionHosts) {
-      const raw = typeof entry === 'string' ? entry : entry?.host;
-      const h = normalizeHostName(raw);
-      if (h) hosts.add(h);
+      const parsed = parseMongoEndpoint(entry, DEFAULT_MONGO_PORT);
+      if (parsed) endpointMap.set(parsed.endpoint, parsed);
     }
   }
 
-  if (hosts.size === 0 && typeof client?.s?.url === 'string') {
+  if (endpointMap.size === 0 && typeof client?.s?.url === 'string') {
     try {
-      const { hosts: urlHosts } = extractHostsFromMongoUri(client.s.url);
-      for (const h of urlHosts) hosts.add(h);
+      const { endpoints } = extractEndpointsFromMongoUri(client.s.url);
+      for (const parsed of endpoints) endpointMap.set(parsed.endpoint, parsed);
     } catch {
       // ignore unparseable url
     }
   }
 
-  return Array.from(hosts);
+  return Array.from(endpointMap.values());
 }
 
 /**
  * Independently verifies that the live MongoDB `db` handle and ioredis `redis` handle
- * actually point to the validated benchmark database, Redis DB 1, and expected hosts/ports.
+ * actually point to the validated benchmark database, Redis DB 1, and expected exact host:port endpoints.
  */
 function verifyConnectedBenchmarkHandles({ db, redis, expected }) {
-  // 1. Verify actual MongoDB database name & connected hosts
+  // 1. Verify actual MongoDB database name & exact connected host:port endpoints
   if (!db || db.databaseName !== REQUIRED_BENCHMARK_DB) {
     throw new Error(
       `SAFETY BLOCK: Connected MongoDB databaseName must be "${REQUIRED_BENCHMARK_DB}", got "${db?.databaseName || '(none)'}"`
     );
   }
 
-  const connectedMongoHosts = extractConnectedMongoHosts(db);
-  if (connectedMongoHosts.length === 0) {
-    throw new Error('SAFETY BLOCK: Unable to verify connected MongoDB host(s) from db.client');
+  const connectedMongoEndpoints = extractConnectedMongoEndpoints(db);
+  if (connectedMongoEndpoints.length === 0) {
+    throw new Error('SAFETY BLOCK: Unable to verify connected MongoDB endpoint(s) from db.client');
   }
 
-  const expectedMongoHostSet = new Set(expected.mongoHosts.map(normalizeHostName));
-  for (const host of connectedMongoHosts) {
-    if (!expected.allowRemote && !LOOPBACK_HOSTS.has(host)) {
-      throw new Error(`SAFETY BLOCK: Connected MongoDB host "${host}" is not a loopback host`);
+  const expectedEndpointSet = new Set(expected.mongoEndpoints.map((e) => e.endpoint));
+  for (const ep of connectedMongoEndpoints) {
+    if (!expected.allowRemote && !LOOPBACK_HOSTS.has(ep.host)) {
+      throw new Error(`SAFETY BLOCK: Connected MongoDB host "${ep.host}" is not a loopback host`);
     }
-    if (!expectedMongoHostSet.has(host)) {
+    if (!expectedEndpointSet.has(ep.endpoint)) {
       throw new Error(
-        `SAFETY BLOCK: Connected MongoDB host "${host}" does not match validated BENCHMARK_MONGO_URI host(s) (${expected.mongoHosts.join(',')})`
+        `SAFETY BLOCK: Connected MongoDB endpoint "${ep.endpoint}" does not match validated BENCHMARK_MONGO_URI endpoint(s) (${Array.from(expectedEndpointSet).join(',')})`
       );
     }
   }
