@@ -1,7 +1,9 @@
 const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
+const swaggerUi = require('swagger-ui-express');
 const env = require('./config/env');
+const openApiSpec = require('./docs/openapi');
 const { getDBStatus } = require('./config/db');
 const { getRedisStatus } = require('./config/redis');
 const { notFoundHandler, errorHandler } = require('./middleware/errorHandler');
@@ -44,6 +46,12 @@ app.get('/health', async (_req, res) => {
     timestamp: new Date().toISOString(),
   });
 });
+
+app.get('/docs/openapi.json', (_req, res) => {
+  return res.status(200).json(openApiSpec);
+});
+app.get('/docs', swaggerUi.setup(openApiSpec));
+app.use('/docs', swaggerUi.serve, swaggerUi.setup(openApiSpec));
 
 app.use('/api/auth', authRoutes);
 app.use('/api/orders', ordersRoutes);
