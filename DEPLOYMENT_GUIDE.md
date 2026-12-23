@@ -75,8 +75,17 @@ Set on **both** `tomato-live-api` and `tomato-live-worker`:
 
 ---
 
-## 6. Deployment Sequence
+## 6. Blueprint Validation & Deployment Sequence
 
+### Blueprint Validation (Pre-Deployment)
+- **Official Render CLI validation** (requires Render CLI `>= 2.7.1`, interactive `render login`, and an active workspace via `render workspace set`):
+  ```bash
+  render blueprints validate render.yaml
+  ```
+  - **Expected successful result:** Exits with status `0` confirming `render.yaml` passes Render's server-side Blueprint schema, plan, region, and `fromService` reference validation.
+- **Local test validation vs. Official validation:** Running `npm test` (`tests/phase4_2_2.test.js`) performs local structural/regex checks on `render.yaml`, `.node-version`, and `package.json` without calling the Render API; it does **not** replace `render blueprints validate render.yaml`.
+
+### Deployment Steps
 1. Create MongoDB Atlas cluster, DB user, and note the connection string.
 2. In Render Dashboard, select **New → Blueprint**, connect the GitHub repository (`main` branch), and apply `render.yaml`.
 3. Add the Render Web & Worker **Outbound IPs** to MongoDB Atlas *Network Access*.

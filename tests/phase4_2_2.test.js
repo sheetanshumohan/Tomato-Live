@@ -57,5 +57,7 @@ describe('Phase 4.2.2 — Render Blueprint & Deployment Configuration', () => {
     expect(guide).toContain('Atlas Flex');
     expect(guide).toContain('Atlas Dedicated (M10 or higher)');
     expect(guide).toContain('npm run verify:infra');
+    expect(guide).toContain('render blueprints validate render.yaml');
+    expect(guide).toContain('2.7.1');
   });
 });
