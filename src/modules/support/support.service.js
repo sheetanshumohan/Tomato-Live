@@ -83,6 +83,7 @@ const ALLOWED_TONES = ['reassuring', 'informative', 'apologetic'];
 const ALLOWED_TEMPLATES = [
   'STATUS_OVERVIEW',
   'AWAITING_PAYMENT_ACTION',
+  'AWAITING_RESTAURANT_ACCEPTANCE',
   'PREPARATION_UPDATE',
   'DISPATCH_IN_PROGRESS',
   'PICKUP_EN_ROUTE',
@@ -119,7 +120,7 @@ function buildSystemPrompt(orderId, verifiedContext) {
     JSON.stringify(verifiedContext),
     'You may call backend tools if additional details are needed.',
     'When ready to respond, reply ONLY with a valid JSON object matching:',
-    '{"tone":"reassuring|informative|apologetic","template":"STATUS_OVERVIEW|AWAITING_PAYMENT_ACTION|PREPARATION_UPDATE|DISPATCH_IN_PROGRESS|PICKUP_EN_ROUTE|DELIVERY_EN_ROUTE|LOCATION_UNAVAILABLE|INSUFFICIENT_DATA"}',
+    '{"tone":"reassuring|informative|apologetic","template":"STATUS_OVERVIEW|AWAITING_PAYMENT_ACTION|AWAITING_RESTAURANT_ACCEPTANCE|PREPARATION_UPDATE|DISPATCH_IN_PROGRESS|PICKUP_EN_ROUTE|DELIVERY_EN_ROUTE|LOCATION_UNAVAILABLE|INSUFFICIENT_DATA"}',
     'Do not include any extra fields or free-text claims.',
   ].join('\n');
 }
@@ -239,10 +240,10 @@ function selectDefaultTemplate({ orderDetails, riderLocation, classification }) 
   if (orderDetails.status === 'PLACED' && orderDetails.paymentStatus !== 'SUCCEEDED') {
     return 'AWAITING_PAYMENT_ACTION';
   }
-  if (
-    (orderDetails.status === 'PLACED' && orderDetails.paymentStatus === 'SUCCEEDED') ||
-    orderDetails.status === 'ACCEPTED'
-  ) {
+  if (orderDetails.status === 'PLACED' && orderDetails.paymentStatus === 'SUCCEEDED') {
+    return 'AWAITING_RESTAURANT_ACCEPTANCE';
+  }
+  if (orderDetails.status === 'ACCEPTED') {
     return 'PREPARATION_UPDATE';
   }
   if (orderDetails.status === 'READY' && !orderDetails.assignedRiderId) {
@@ -266,11 +267,10 @@ function isTemplateAllowedForFacts(template, { orderDetails, riderLocation, clas
       return true;
     case 'AWAITING_PAYMENT_ACTION':
       return orderDetails.status === 'PLACED' && orderDetails.paymentStatus !== 'SUCCEEDED';
+    case 'AWAITING_RESTAURANT_ACCEPTANCE':
+      return orderDetails.status === 'PLACED' && orderDetails.paymentStatus === 'SUCCEEDED';
     case 'PREPARATION_UPDATE':
-      return (
-        (orderDetails.status === 'PLACED' && orderDetails.paymentStatus === 'SUCCEEDED') ||
-        orderDetails.status === 'ACCEPTED'
-      );
+      return orderDetails.status === 'ACCEPTED';
     case 'DISPATCH_IN_PROGRESS':
       return orderDetails.status === 'READY' && !orderDetails.assignedRiderId;
     case 'PICKUP_EN_ROUTE':
@@ -298,7 +298,10 @@ function renderConversationalLead(tone, template) {
     STATUS_OVERVIEW: 'Here are the current details from our system.',
     AWAITING_PAYMENT_ACTION:
       'Please complete your payment so the restaurant can accept and prepare your order.',
-    PREPARATION_UPDATE: 'Your order is currently with the restaurant.',
+    AWAITING_RESTAURANT_ACCEPTANCE:
+      'Your payment has been received. Your order is waiting for the restaurant to accept it.',
+    PREPARATION_UPDATE:
+      'Your order has been accepted and is currently being prepared by the restaurant.',
     DISPATCH_IN_PROGRESS:
       'Your restaurant has marked the order ready, and a delivery rider has not yet been assigned while our system searches for an available rider.',
     PICKUP_EN_ROUTE: 'A rider has been assigned and is heading to the restaurant for pickup.',
