@@ -1,0 +1,91 @@
+services:
+  - type: keyvalue
+    name: tomato-live-redis
+    region: singapore
+    plan: starter
+    maxmemoryPolicy: noeviction
+    persistenceMode: journal-snapshot
+    ipAllowList: []
+
+  - type: web
+    name: tomato-live-api
+    runtime: node
+    region: singapore
+    plan: starter
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: MONGO_URI
+        sync: false
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: tomato-live-redis
+          property: connectionString
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JWT_EXPIRES_IN
+        value: 7d
+      - key: PAYMENT_WEBHOOK_SECRET
+        sync: false
+      - key: PAYMENT_WEBHOOK_TOLERANCE_SECONDS
+        value: "300"
+      - key: SOCKET_ALLOWED_ORIGINS
+        sync: false
+      - key: ENABLE_EVAL_ACTORS
+        value: "true"
+      - key: AI_API_KEY
+        sync: false
+      - key: AI_MODEL
+        value: gpt-4o-mini
+      - key: AI_BASE_URL
+        value: https://api.openai.com/v1
+      - key: AI_TIMEOUT_MS
+        value: "15000"
+      - key: AI_MAX_TOOL_ITERATIONS
+        value: "4"
+      - key: AI_MAX_TOOL_CALLS
+        value: "8"
+
+  - type: worker
+    name: tomato-live-worker
+    runtime: node
+    region: singapore
+    plan: starter
+    buildCommand: npm ci
+    startCommand: npm run worker
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: MONGO_URI
+        sync: false
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: tomato-live-redis
+          property: connectionString
+      - key: JWT_SECRET
+        sync: false
+      - key: PAYMENT_WEBHOOK_SECRET
+        sync: false
+      - key: PAYMENT_WEBHOOK_TOLERANCE_SECONDS
+        value: "300"
+      - key: SOCKET_ALLOWED_ORIGINS
+        sync: false
+      - key: ENABLE_EVAL_ACTORS
+        value: "true"
+      - key: AI_API_KEY
+        sync: false
+      - key: AI_MODEL
+        value: gpt-4o-mini
+      - key: AI_BASE_URL
+        value: https://api.openai.com/v1
+      - key: AI_TIMEOUT_MS
+        value: "15000"
+      - key: AI_MAX_TOOL_ITERATIONS
+        value: "4"
+      - key: AI_MAX_TOOL_CALLS
+        value: "8"

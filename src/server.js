@@ -18,8 +18,8 @@ async function startServer() {
   server = http.createServer(app);
   initSocketIO(server);
 
-  server.listen(env.PORT, () => {
-    console.log(`[API] Tomato Live server listening on port ${env.PORT} (${env.NODE_ENV})`);
+  server.listen(env.PORT, '0.0.0.0', () => {
+    console.log(`[API] Tomato Live server listening on 0.0.0.0:${env.PORT} (${env.NODE_ENV})`);
   });
 }
 

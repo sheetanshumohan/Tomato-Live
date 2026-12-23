@@ -4,7 +4,7 @@
   "description": "Tomato Live: Order Dispatch and Live Tracking Backend",
   "main": "src/server.js",
   "engines": {
-    "node": ">=20.19.0"
+    "node": ">=24.21.0 <25.0.0"
   },
   "scripts": {
     "start": "node src/server.js",
@@ -13,7 +13,8 @@
     "worker:dev": "nodemon src/worker.js",
     "test": "vitest run",
     "test:watch": "vitest",
-    "benchmark:dispatch": "node scripts/dispatch-benchmark.js"
+    "benchmark:dispatch": "node scripts/dispatch-benchmark.js",
+    "verify:infra": "node scripts/verify-prod-infra.js"
   },
   "keywords": [
     "tomato-live",

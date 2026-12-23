@@ -58,6 +58,15 @@ if (!parsed.success) {
 const config = parsed.data;
 
 if (config.NODE_ENV === 'production') {
+  const isLocalUri = (uri) => /\b(localhost|127\.0\.0\.1|::1)\b/i.test(uri || '');
+  if (!process.env.MONGO_URI || isLocalUri(config.MONGO_URI)) {
+    console.error('FATAL: Production requires an explicit non-local MONGO_URI (MongoDB Atlas).');
+    process.exit(1);
+  }
+  if (!process.env.REDIS_URL || isLocalUri(config.REDIS_URL)) {
+    console.error('FATAL: Production requires an explicit non-local REDIS_URL (Render Key Value).');
+    process.exit(1);
+  }
   if (!config.JWT_SECRET || config.JWT_SECRET === DEV_FALLBACK_JWT_SECRET || config.JWT_SECRET.length < 32) {
     console.error('FATAL: Production requires a strong JWT_SECRET (>= 32 characters, not the development fallback).');
     process.exit(1);
