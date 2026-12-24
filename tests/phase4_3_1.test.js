@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import { createRequire } from 'module';
 
 const require = createRequire(import.meta.url);
@@ -482,5 +482,122 @@ describe('Phase 4.3.1 — Dispatch Retry Generation Churn & Durable Backoff', ()
     expect(cooldownOutcome.dispatched).toBe(false);
     expect(cooldownOutcome.reason).toBe('RETRY_COOLDOWN_ACTIVE');
     expect(await Offer.countDocuments({ orderId, status: 'PENDING' })).toBe(0);
+  });
+
+  it('16. Phase 4.3.3: atomic transactional fencing rejects dispatchGeneration or retryCount changed after initial read', async () => {
+    const { riders, restaurants, customers } = await seedActors({ riders: 1, capacity: 1 });
+    await User.updateOne({ id: restaurants[0].id }, { $set: { location: { lat: 27.1767, lng: 78.0081 } } });
+    await setRiderLocation(riders[0], 27.1768, 78.0082);
+
+    const orderId = await createReadyOrder({ customer: customers[0], restaurant: restaurants[0] });
+    await Order.updateOne({ id: orderId }, { $set: { dispatchGeneration: 2, dispatchRetryCount: 1 } });
+
+    // Case A: dispatchGeneration bumps after initial Order.findOne read, before transaction
+    const origDistinct = Offer.distinct.bind(Offer);
+    const spyA = vi.spyOn(Offer, 'distinct').mockImplementationOnce(async (...args) => {
+      await Order.updateOne({ id: orderId }, { $set: { dispatchGeneration: 3 } });
+      return origDistinct(...args);
+    });
+
+    const resA = await dispatchService.dispatchOrder(orderId, {
+      expectedDispatchGeneration: 2,
+      expectedRetryCount: 1,
+      scheduleQueueJobs: false,
+    });
+    spyA.mockRestore();
+
+    expect(resA.dispatched).toBe(false);
+    expect(resA.reason).toBe('STALE_DISPATCH_GENERATION');
+    expect(await Offer.countDocuments({ orderId })).toBe(0);
+    expect((await User.findOne({ id: riders[0].id }).lean()).reservedOrderCount).toBe(0);
+
+    // Case B: dispatchRetryCount bumps after initial Order.findOne read, before transaction
+    const spyB = vi.spyOn(Offer, 'distinct').mockImplementationOnce(async (...args) => {
+      await Order.updateOne({ id: orderId }, { $set: { dispatchRetryCount: 2 } });
+      return origDistinct(...args);
+    });
+
+    const resB = await dispatchService.dispatchOrder(orderId, {
+      expectedDispatchGeneration: 3,
+      expectedRetryCount: 1,
+      scheduleQueueJobs: false,
+    });
+    spyB.mockRestore();
+
+    expect(resB.dispatched).toBe(false);
+    expect(resB.reason).toBe('STALE_RETRY_GENERATION');
+    expect(await Offer.countDocuments({ orderId })).toBe(0);
+    expect((await User.findOne({ id: riders[0].id }).lean()).reservedOrderCount).toBe(0);
+  });
+
+  it('17. Phase 4.3.3: failed rider reservation preserves dispatchRetryCount > 0 and schedules next delayed retry', async () => {
+    const { riders, restaurants, customers } = await seedActors({ riders: 1, capacity: 1 });
+    await User.updateOne({ id: restaurants[0].id }, { $set: { location: { lat: 27.1767, lng: 78.0081 } } });
+    await setRiderLocation(riders[0], 27.1768, 78.0082);
+
+    const orderId = await createReadyOrder({ customer: customers[0], restaurant: restaurants[0] });
+    const pastCooldown = new Date(Date.now() - 500);
+    await Order.updateOne(
+      { id: orderId },
+      { $set: { dispatchRetryCount: 1, nextDispatchRetryAt: pastCooldown } }
+    );
+
+    // Rider passes initial User.find eligibility, then becomes full before transaction reservation
+    const origDistinct = Offer.distinct.bind(Offer);
+    const spy = vi.spyOn(Offer, 'distinct').mockImplementationOnce(async (...args) => {
+      const res = await origDistinct(...args);
+      await User.updateOne({ id: riders[0].id }, { $set: { reservedOrderCount: 1 } });
+      return res;
+    });
+
+    const queue = getDispatchQueue();
+    const outcome = await dispatchService.dispatchOrder(orderId, {
+      queue,
+      retryDelayMs: 3000,
+      maxRetryDelayMs: 30000,
+    });
+    spy.mockRestore();
+
+    expect(outcome.dispatched).toBe(false);
+    expect(outcome.reason).toBe('NO_ELIGIBLE_RIDERS');
+    // Preserved retryCount=1 and incremented to 2 instead of resetting to 0 -> 1!
+    expect(outcome.retryCount).toBe(2);
+    expect(outcome.retryDelayMs).toBe(6000);
+
+    const updatedOrder = await Order.findOne({ id: orderId }).lean();
+    expect(updatedOrder.dispatchRetryCount).toBe(2);
+    expect(new Date(updatedOrder.nextDispatchRetryAt).getTime()).toBeGreaterThan(Date.now());
+    expect(await Offer.countDocuments({ orderId })).toBe(0);
+
+    const delayed = (await queue.getJobs(['delayed'])).filter(
+      (j) => j && j.name === 'dispatch-order' && j.data?.orderId === orderId
+    );
+    expect(delayed.length).toBe(1);
+    expect(delayed[0].id).toBe(`dispatch-retry-${orderId}-gen-0-r-2`);
+  });
+
+  it('18. Phase 4.3.3: concurrent dispatch jobs cannot create duplicate pending offers or over-reserve capacity', async () => {
+    const { riders, restaurants, customers } = await seedActors({ riders: 1, capacity: 1 });
+    await User.updateOne({ id: restaurants[0].id }, { $set: { location: { lat: 27.1767, lng: 78.0081 } } });
+    await setRiderLocation(riders[0], 27.1768, 78.0082);
+
+    const orderId = await createReadyOrder({ customer: customers[0], restaurant: restaurants[0] });
+    await Order.updateOne({ id: orderId }, { $set: { dispatchRetryCount: 2 } });
+
+    const [r1, r2] = await Promise.all([
+      dispatchService.dispatchOrder(orderId, { scheduleQueueJobs: false }),
+      dispatchService.dispatchOrder(orderId, { scheduleQueueJobs: false }),
+    ]);
+
+    const dispatchedCount = [r1, r2].filter((r) => r.dispatched).length;
+    expect(dispatchedCount).toBe(1);
+    expect(await Offer.countDocuments({ orderId, status: 'PENDING' })).toBe(1);
+
+    const riderDoc = await User.findOne({ id: riders[0].id }).lean();
+    expect(riderDoc.reservedOrderCount).toBe(1);
+
+    const orderDoc = await Order.findOne({ id: orderId }).lean();
+    expect(orderDoc.dispatchRetryCount).toBe(0);
+    expect(orderDoc.nextDispatchRetryAt).toBeNull();
   });
 });

@@ -418,6 +418,37 @@ async function dispatchOrder(orderId, options = {}) {
     const eligibleSet = new Set(eligibleUsers.map((u) => u.id));
     const orderedCandidates = candidateIds.filter((id) => eligibleSet.has(id));
 
+    const orderLockFilter = {
+      id: orderId,
+      status: 'READY',
+      assignedRiderId: null,
+    };
+    const andClauses = [];
+    if (
+      options.expectedDispatchGeneration !== undefined &&
+      options.expectedDispatchGeneration !== null
+    ) {
+      if (options.expectedDispatchGeneration === 0) {
+        andClauses.push({
+          $or: [{ dispatchGeneration: 0 }, { dispatchGeneration: { $exists: false } }],
+        });
+      } else {
+        andClauses.push({ dispatchGeneration: options.expectedDispatchGeneration });
+      }
+    }
+    if (options.expectedRetryCount !== undefined && options.expectedRetryCount !== null) {
+      if (options.expectedRetryCount === 0) {
+        andClauses.push({
+          $or: [{ dispatchRetryCount: 0 }, { dispatchRetryCount: { $exists: false } }],
+        });
+      } else {
+        andClauses.push({ dispatchRetryCount: options.expectedRetryCount });
+      }
+    }
+    if (andClauses.length > 0) {
+      orderLockFilter.$and = andClauses;
+    }
+
     for (const riderId of orderedCandidates) {
       const session = await mongoose.startSession();
       try {
@@ -425,22 +456,31 @@ async function dispatchOrder(orderId, options = {}) {
 
         await session.withTransaction(async () => {
           const lockedOrder = await Order.findOneAndUpdate(
-            {
-              id: orderId,
-              status: 'READY',
-              assignedRiderId: null,
-            },
-            {
-              $set: {
-                dispatchRetryCount: 0,
-                nextDispatchRetryAt: null,
-              },
-              $inc: { version: 1 },
-            },
+            orderLockFilter,
+            { $inc: { version: 1 } },
             { returnDocument: 'after', session }
           );
 
           if (!lockedOrder) {
+            const current = await Order.findOne({ id: orderId }).session(session).lean();
+            if (current && current.status === 'READY' && current.assignedRiderId === null) {
+              if (
+                options.expectedDispatchGeneration !== undefined &&
+                options.expectedDispatchGeneration !== null &&
+                (current.dispatchGeneration || 0) !== options.expectedDispatchGeneration
+              ) {
+                attemptOutcome = { dispatched: false, reason: 'STALE_DISPATCH_GENERATION' };
+                return;
+              }
+              if (
+                options.expectedRetryCount !== undefined &&
+                options.expectedRetryCount !== null &&
+                (current.dispatchRetryCount || 0) !== options.expectedRetryCount
+              ) {
+                attemptOutcome = { dispatched: false, reason: 'STALE_RETRY_GENERATION' };
+                return;
+              }
+            }
             attemptOutcome = { dispatched: false, reason: 'ORDER_NOT_ELIGIBLE' };
             return;
           }
@@ -459,7 +499,9 @@ async function dispatchOrder(orderId, options = {}) {
           );
 
           if (!reservedRider) {
-            return;
+            const unavailableErr = new Error('Candidate rider no longer has available capacity');
+            unavailableErr.code = 'CANDIDATE_RIDER_UNAVAILABLE';
+            throw unavailableErr;
           }
 
           const priorCount = await Offer.countDocuments({ orderId }).session(session);
@@ -478,6 +520,18 @@ async function dispatchOrder(orderId, options = {}) {
             { session }
           );
 
+          // Reset retry state only after rider capacity is reserved and offer is created
+          await Order.updateOne(
+            { id: orderId },
+            {
+              $set: {
+                dispatchRetryCount: 0,
+                nextDispatchRetryAt: null,
+              },
+            },
+            { session }
+          );
+
           createdOffer = offerDoc.toJSON();
           attemptOutcome = { dispatched: true, offer: createdOffer };
         });
@@ -489,6 +543,9 @@ async function dispatchOrder(orderId, options = {}) {
           break;
         }
       } catch (err) {
+        if (err && err.code === 'CANDIDATE_RIDER_UNAVAILABLE') {
+          continue;
+        }
         if (err && err.code === 11000) {
           return { dispatched: false, reason: 'CONCURRENT_PENDING_OFFER' };
         }
