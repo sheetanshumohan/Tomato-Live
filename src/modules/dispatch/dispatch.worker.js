@@ -22,7 +22,10 @@ function createDispatchWorker(options = {}) {
           offerExpiryMs: job.data.offerExpiryMs,
           searchRadiusKm: job.data.searchRadiusKm,
           retryDelayMs: job.data.retryDelayMs,
+          maxRetryDelayMs: job.data.maxRetryDelayMs,
           retryCount: job.data.retryCount,
+          expectedDispatchGeneration: job.data.expectedDispatchGeneration,
+          expectedRetryCount: job.data.expectedRetryCount,
         });
       }
 
@@ -31,6 +34,8 @@ function createDispatchWorker(options = {}) {
           offerExpiryMs: job.data.offerExpiryMs,
           searchRadiusKm: job.data.searchRadiusKm,
           retryDelayMs: job.data.retryDelayMs,
+          maxRetryDelayMs: job.data.maxRetryDelayMs,
+          expectedExpiryGeneration: job.data.expectedExpiryGeneration,
         });
       }
 

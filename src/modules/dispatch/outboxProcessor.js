@@ -155,16 +155,47 @@ async function recoverDispatchState(options = {}) {
     }
   }
 
-  // Also check EXPIRED offers that WERE marked scheduled, in case their BullMQ job terminally failed or completed without dispatching
+  // Also check EXPIRED offers that WERE marked scheduled, in case their BullMQ job terminally failed or completed without dispatching.
+  // Deduplicate to only the latest EXPIRED offer per orderId and skip orders with active jobs or active retry cooldowns.
   const maybeFailedOrIncompleteNext = await Offer.find({
     status: 'EXPIRED',
     nextDispatchScheduledAt: { $ne: null },
   })
-    .sort({ updatedAt: -1 })
+    .sort({ attemptNumber: -1, updatedAt: -1 })
     .limit(50)
     .lean();
 
+  const latestExpiredByOrder = new Map();
   for (const offer of maybeFailedOrIncompleteNext) {
+    if (!latestExpiredByOrder.has(offer.orderId)) {
+      latestExpiredByOrder.set(offer.orderId, offer);
+    }
+  }
+
+  let activeDispatchOrderIds = options.activeDispatchOrderIds;
+  if (!activeDispatchOrderIds && latestExpiredByOrder.size > 0) {
+    const activeJobs = await queue.getJobs(['waiting', 'delayed', 'active', 'prioritized']);
+    activeDispatchOrderIds = new Set();
+    for (const job of activeJobs) {
+      if (job && job.name === 'dispatch-order' && job.data && job.data.orderId) {
+        activeDispatchOrderIds.add(job.data.orderId);
+      }
+    }
+  }
+
+  for (const offer of latestExpiredByOrder.values()) {
+    if (activeDispatchOrderIds && activeDispatchOrderIds.has(offer.orderId)) {
+      continue;
+    }
+
+    const order = await Order.findOne({ id: offer.orderId }).lean();
+    if (!order || order.status !== 'READY' || order.assignedRiderId !== null) {
+      continue;
+    }
+    if (order.nextDispatchRetryAt && new Date(order.nextDispatchRetryAt).getTime() > now.getTime()) {
+      continue;
+    }
+
     const baseJobId = `dispatch-${offer.orderId}-attempt-${offer.attemptNumber + 1}`;
     const gen = offer.nextDispatchGeneration || 0;
     const jobId = gen === 0 ? baseJobId : `${baseJobId}-gen-${gen}`;
@@ -175,6 +206,7 @@ async function recoverDispatchState(options = {}) {
         const res = await dispatchService.scheduleNextDispatchJob(offer, { ...options, queue });
         if (res.scheduled) {
           summary.recoveredNextDispatches += 1;
+          if (activeDispatchOrderIds) activeDispatchOrderIds.add(offer.orderId);
         }
       }
     }
@@ -203,16 +235,23 @@ async function reconcileOrphanReadyOrders(options = {}) {
     return { reconciled: 0 };
   }
 
-  const activeJobs = await queue.getJobs(['waiting', 'delayed', 'active', 'prioritized']);
-  const ordersWithActiveDispatchJob = new Set();
-  for (const job of activeJobs) {
-    if (job && job.name === 'dispatch-order' && job.data && job.data.orderId) {
-      ordersWithActiveDispatchJob.add(job.data.orderId);
+  let ordersWithActiveDispatchJob = options.activeDispatchOrderIds;
+  if (!ordersWithActiveDispatchJob) {
+    const activeJobs = await queue.getJobs(['waiting', 'delayed', 'active', 'prioritized']);
+    ordersWithActiveDispatchJob = new Set();
+    for (const job of activeJobs) {
+      if (job && job.name === 'dispatch-order' && job.data && job.data.orderId) {
+        ordersWithActiveDispatchJob.add(job.data.orderId);
+      }
     }
   }
 
   for (const order of readyOrders) {
     if (ordersWithActiveDispatchJob.has(order.id)) {
+      continue;
+    }
+
+    if (order.nextDispatchRetryAt && new Date(order.nextDispatchRetryAt).getTime() > now.getTime()) {
       continue;
     }
 
@@ -254,6 +293,8 @@ async function reconcileOrphanReadyOrders(options = {}) {
       'dispatch-order',
       {
         orderId: claimed.id,
+        expectedDispatchGeneration: claimed.dispatchGeneration,
+        retryCount: claimed.dispatchRetryCount || 0,
         offerExpiryMs: options.offerExpiryMs,
         searchRadiusKm: options.searchRadiusKm,
         retryDelayMs: options.retryDelayMs,
@@ -261,6 +302,7 @@ async function reconcileOrphanReadyOrders(options = {}) {
       },
       { jobId }
     );
+    ordersWithActiveDispatchJob.add(claimed.id);
     reconciled += 1;
   }
 
@@ -330,8 +372,16 @@ function startOutboxPoller(options = {}) {
     try {
       await processOutboxOnce({ ...options, workerId });
       await processTrackingOutboxOnce({ ...options, workerId });
-      await recoverDispatchState(options);
-      await reconcileOrphanReadyOrders(options);
+      const queue = options.queue || getDispatchQueue();
+      const activeJobs = await queue.getJobs(['waiting', 'delayed', 'active', 'prioritized']);
+      const activeDispatchOrderIds = new Set();
+      for (const job of activeJobs) {
+        if (job && job.name === 'dispatch-order' && job.data && job.data.orderId) {
+          activeDispatchOrderIds.add(job.data.orderId);
+        }
+      }
+      await recoverDispatchState({ ...options, queue, activeDispatchOrderIds });
+      await reconcileOrphanReadyOrders({ ...options, queue, activeDispatchOrderIds });
     } catch (err) {
       if (env.NODE_ENV !== 'test') {
         console.error('[Outbox] Poller/recovery error:', err.message);

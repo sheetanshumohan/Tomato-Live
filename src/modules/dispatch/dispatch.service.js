@@ -238,6 +238,26 @@ async function scheduleNextDispatchJob(expiredOffer, options = {}) {
     return { scheduled: false, skipped: true, reason: 'PENDING_OFFER_EXISTS' };
   }
 
+  const newerOffer = await Offer.findOne({
+    orderId: freshOffer.orderId,
+    attemptNumber: { $gt: freshOffer.attemptNumber },
+  }).lean();
+  if (newerOffer) {
+    await Offer.updateOne(
+      { offerId: freshOffer.offerId, nextDispatchScheduledAt: null },
+      { $set: { nextDispatchScheduledAt: new Date() } }
+    );
+    return { scheduled: false, skipped: true, reason: 'SUPERSEDED_BY_NEWER_OFFER' };
+  }
+
+  if (order.nextDispatchRetryAt && new Date(order.nextDispatchRetryAt).getTime() > Date.now()) {
+    await Offer.updateOne(
+      { offerId: freshOffer.offerId, nextDispatchScheduledAt: null },
+      { $set: { nextDispatchScheduledAt: new Date() } }
+    );
+    return { scheduled: false, skipped: true, reason: 'RETRY_COOLDOWN_ACTIVE' };
+  }
+
   if (await hasActiveDispatchJobForOrder(queue, freshOffer.orderId)) {
     await Offer.updateOne(
       { offerId: freshOffer.offerId, nextDispatchScheduledAt: null },
@@ -271,6 +291,19 @@ async function scheduleNextDispatchJob(expiredOffer, options = {}) {
         status: 'PENDING',
       }).lean();
       if (latestPending) {
+        return true;
+      }
+      const newer = await Offer.findOne({
+        orderId: freshOffer.orderId,
+        attemptNumber: { $gt: freshOffer.attemptNumber },
+      }).lean();
+      if (newer) {
+        return true;
+      }
+      if (
+        latestOrder.nextDispatchRetryAt &&
+        new Date(latestOrder.nextDispatchRetryAt).getTime() > Date.now()
+      ) {
         return true;
       }
       return hasActiveDispatchJobForOrder(queue, freshOffer.orderId);
@@ -323,6 +356,22 @@ async function dispatchOrder(orderId, options = {}) {
     return { dispatched: false, reason: 'ORDER_NOT_ELIGIBLE' };
   }
 
+  if (
+    options.expectedDispatchGeneration !== undefined &&
+    options.expectedDispatchGeneration !== null &&
+    (order.dispatchGeneration || 0) !== options.expectedDispatchGeneration
+  ) {
+    return { dispatched: false, reason: 'STALE_DISPATCH_GENERATION' };
+  }
+
+  if (
+    options.expectedRetryCount !== undefined &&
+    options.expectedRetryCount !== null &&
+    (order.dispatchRetryCount || 0) !== options.expectedRetryCount
+  ) {
+    return { dispatched: false, reason: 'STALE_RETRY_GENERATION' };
+  }
+
   const existingPending = await Offer.findOne({ orderId, status: 'PENDING' }).lean();
   if (existingPending) {
     return { dispatched: false, reason: 'PENDING_OFFER_EXISTS', offerId: existingPending.offerId };
@@ -368,7 +417,13 @@ async function dispatchOrder(orderId, options = {}) {
               status: 'READY',
               assignedRiderId: null,
             },
-            { $inc: { version: 1 } },
+            {
+              $set: {
+                dispatchRetryCount: 0,
+                nextDispatchRetryAt: null,
+              },
+              $inc: { version: 1 },
+            },
             { returnDocument: 'after', session }
           );
 
@@ -452,31 +507,61 @@ async function dispatchOrder(orderId, options = {}) {
     return { dispatched: true, offer: createdOffer };
   }
 
+  const currentRetryCount = order.dispatchRetryCount ?? retryCount;
   const nextDelay = Math.min(
-    retryDelayMs * Math.pow(2, Math.min(retryCount, 6)),
+    retryDelayMs * Math.pow(2, Math.min(currentRetryCount, 6)),
     maxRetryDelayMs
   );
+  const nextRetryAt = new Date(Date.now() + nextDelay);
+
+  const claimedRetry = await Order.findOneAndUpdate(
+    {
+      id: orderId,
+      status: 'READY',
+      assignedRiderId: null,
+      dispatchRetryCount: currentRetryCount,
+    },
+    {
+      $set: { nextDispatchRetryAt: nextRetryAt },
+      $inc: { dispatchRetryCount: 1 },
+    },
+    { returnDocument: 'after' }
+  );
+
+  if (!claimedRetry) {
+    return { dispatched: false, reason: 'RETRY_ALREADY_CLAIMED' };
+  }
 
   if (scheduleQueueJobs) {
-    const queue = getDispatchQueue();
-    await queue.add(
-      'dispatch-order',
-      {
+    const queue = options.queue || getDispatchQueue();
+    const gen = claimedRetry.dispatchGeneration || 0;
+    const retryStep = claimedRetry.dispatchRetryCount;
+    await ensureBullMQJobScheduled({
+      queue,
+      baseJobId: `dispatch-retry-${orderId}-gen-${gen}-r-${retryStep}`,
+      generation: 0,
+      jobName: 'dispatch-order',
+      data: {
         orderId,
-        retryCount: retryCount + 1,
+        retryCount: retryStep,
+        expectedDispatchGeneration: gen,
+        expectedRetryCount: retryStep,
         offerExpiryMs,
         searchRadiusKm,
         retryDelayMs,
         maxRetryDelayMs,
       },
-      {
-        delay: nextDelay,
-        jobId: `dispatch-retry-${orderId}-${retryCount + 1}`,
-      }
-    );
+      delay: nextDelay,
+    });
   }
 
-  return { dispatched: false, reason: 'NO_ELIGIBLE_RIDERS', retryDelayMs: nextDelay };
+  return {
+    dispatched: false,
+    reason: 'NO_ELIGIBLE_RIDERS',
+    retryDelayMs: nextDelay,
+    retryCount: claimedRetry.dispatchRetryCount,
+    nextDispatchRetryAt: nextRetryAt.toISOString(),
+  };
 }
 
 async function acceptOffer(riderId, offerId) {
@@ -607,12 +692,20 @@ async function expireOffer(offerId, options = {}) {
   try {
     await session.withTransaction(async () => {
       const now = new Date();
+      const expiryQuery = {
+        offerId,
+        status: 'PENDING',
+        expiresAt: { $lte: now },
+      };
+      if (
+        options.expectedExpiryGeneration !== undefined &&
+        options.expectedExpiryGeneration !== null
+      ) {
+        expiryQuery.expiryJobGeneration = options.expectedExpiryGeneration;
+      }
+
       expiredOffer = await Offer.findOneAndUpdate(
-        {
-          offerId,
-          status: 'PENDING',
-          expiresAt: { $lte: now },
-        },
+        expiryQuery,
         { $set: { status: 'EXPIRED' } },
         { returnDocument: 'after', session }
       );

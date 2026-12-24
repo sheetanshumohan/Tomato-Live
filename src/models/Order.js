@@ -80,6 +80,14 @@ const orderSchema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
+    dispatchRetryCount: {
+      type: Number,
+      default: 0,
+    },
+    nextDispatchRetryAt: {
+      type: Date,
+      default: null,
+    },
     version: {
       type: Number,
       default: 0,
