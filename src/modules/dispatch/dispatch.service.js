@@ -267,6 +267,8 @@ async function scheduleNextDispatchJob(expiredOffer, options = {}) {
   }
 
   const generation = freshOffer.nextDispatchGeneration || 0;
+  const orderDispatchGeneration = order.dispatchGeneration || 0;
+  const orderRetryCount = order.dispatchRetryCount || 0;
 
   const result = await ensureBullMQJobScheduled({
     queue,
@@ -275,6 +277,9 @@ async function scheduleNextDispatchJob(expiredOffer, options = {}) {
     jobName: 'dispatch-order',
     data: {
       orderId: freshOffer.orderId,
+      expectedDispatchGeneration: orderDispatchGeneration,
+      expectedRetryCount: orderRetryCount,
+      retryCount: orderRetryCount,
       offerExpiryMs: options.offerExpiryMs,
       searchRadiusKm: options.searchRadiusKm,
       retryDelayMs: options.retryDelayMs,
@@ -370,6 +375,14 @@ async function dispatchOrder(orderId, options = {}) {
     (order.dispatchRetryCount || 0) !== options.expectedRetryCount
   ) {
     return { dispatched: false, reason: 'STALE_RETRY_GENERATION' };
+  }
+
+  if (order.nextDispatchRetryAt && new Date(order.nextDispatchRetryAt).getTime() > Date.now()) {
+    return {
+      dispatched: false,
+      reason: 'RETRY_COOLDOWN_ACTIVE',
+      nextDispatchRetryAt: new Date(order.nextDispatchRetryAt).toISOString(),
+    };
   }
 
   const existingPending = await Offer.findOne({ orderId, status: 'PENDING' }).lean();
@@ -507,20 +520,29 @@ async function dispatchOrder(orderId, options = {}) {
     return { dispatched: true, offer: createdOffer };
   }
 
-  const currentRetryCount = order.dispatchRetryCount ?? retryCount;
+  const currentRetryCount = order.dispatchRetryCount ?? 0;
   const nextDelay = Math.min(
     retryDelayMs * Math.pow(2, Math.min(currentRetryCount, 6)),
     maxRetryDelayMs
   );
   const nextRetryAt = new Date(Date.now() + nextDelay);
 
+  const retryFilter = {
+    id: orderId,
+    status: 'READY',
+    assignedRiderId: null,
+  };
+  if (currentRetryCount === 0) {
+    retryFilter.$or = [
+      { dispatchRetryCount: 0 },
+      { dispatchRetryCount: { $exists: false } },
+    ];
+  } else {
+    retryFilter.dispatchRetryCount = currentRetryCount;
+  }
+
   const claimedRetry = await Order.findOneAndUpdate(
-    {
-      id: orderId,
-      status: 'READY',
-      assignedRiderId: null,
-      dispatchRetryCount: currentRetryCount,
-    },
+    retryFilter,
     {
       $set: { nextDispatchRetryAt: nextRetryAt },
       $inc: { dispatchRetryCount: 1 },

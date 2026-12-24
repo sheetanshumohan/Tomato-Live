@@ -243,6 +243,9 @@ describe('Phase 4.3.1 — Dispatch Retry Generation Churn & Durable Backoff', ()
     expect(res1.retryCount).toBe(1);
     expect(res1.retryDelayMs).toBe(3000);
 
+    // Simulate 3s cooldown elapsing before retry 2 fires
+    await Order.updateOne({ id: orderId }, { $set: { nextDispatchRetryAt: new Date(Date.now() - 50) } });
+
     const res2 = await dispatchService.dispatchOrder(orderId, {
       queue,
       retryDelayMs: 3000,
@@ -384,5 +387,100 @@ describe('Phase 4.3.1 — Dispatch Retry Generation Churn & Durable Backoff', ()
     } finally {
       await worker2.close();
     }
+  });
+
+  it('14. Phase 4.3.2: raw legacy MongoDB order without dispatchRetryCount or nextDispatchRetryAt safely claims retryCount 1', async () => {
+    const { restaurants, customers } = await seedActors({ riders: 0, capacity: 1 });
+    await User.updateOne({ id: restaurants[0].id }, { $set: { location: { lat: 27.1767, lng: 78.0081 } } });
+
+    const legacyOrderId = crypto.randomUUID();
+    // Insert directly into MongoDB collection WITHOUT dispatchRetryCount, nextDispatchRetryAt, or dispatchGeneration
+    await Order.collection.insertOne({
+      id: legacyOrderId,
+      customerId: customers[0].id,
+      restaurantId: restaurants[0].id,
+      assignedRiderId: null,
+      items: [{ name: 'Legacy Meal', quantity: 1, price: 200 }],
+      total: 200,
+      status: 'READY',
+      paymentStatus: 'SUCCEEDED',
+      version: 1,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    const rawBefore = await Order.collection.findOne({ id: legacyOrderId });
+    expect('dispatchRetryCount' in rawBefore).toBe(false);
+    expect('nextDispatchRetryAt' in rawBefore).toBe(false);
+
+    const queue = getDispatchQueue();
+    const res = await dispatchService.dispatchOrder(legacyOrderId, {
+      queue,
+      retryDelayMs: 3000,
+      maxRetryDelayMs: 30000,
+    });
+
+    expect(res.dispatched).toBe(false);
+    expect(res.reason).toBe('NO_ELIGIBLE_RIDERS');
+    expect(res.retryCount).toBe(1);
+
+    const rawAfter = await Order.collection.findOne({ id: legacyOrderId });
+    expect(rawAfter.dispatchRetryCount).toBe(1);
+    expect(rawAfter.nextDispatchRetryAt).toBeTruthy();
+
+    const delayed = (await queue.getJobs(['delayed'])).filter(
+      (j) => j && j.name === 'dispatch-order' && j.data?.orderId === legacyOrderId
+    );
+    expect(delayed.length).toBe(1);
+    expect(delayed[0].id).toBe(`dispatch-retry-${legacyOrderId}-gen-0-r-1`);
+  });
+
+  it('15. Phase 4.3.2: scheduleNextDispatchJob carries expectedDispatchGeneration/expectedRetryCount and premature cooldown is enforced', async () => {
+    const { riders, restaurants, customers } = await seedActors({ riders: 1, capacity: 1 });
+    await User.updateOne({ id: restaurants[0].id }, { $set: { location: { lat: 27.1767, lng: 78.0081 } } });
+    await setRiderLocation(riders[0], 27.1768, 78.0082);
+
+    const orderId = await createReadyOrder({ customer: customers[0], restaurant: restaurants[0] });
+    await Order.updateOne({ id: orderId }, { $set: { dispatchGeneration: 4, dispatchRetryCount: 2 } });
+
+    const expiredOffer = await Offer.create({
+      orderId,
+      riderId: riders[0].id,
+      status: 'EXPIRED',
+      expiresAt: new Date(Date.now() - 1000),
+      attemptNumber: 1,
+    });
+
+    const queue = getDispatchQueue();
+    const schedRes = await dispatchService.scheduleNextDispatchJob(expiredOffer, { queue });
+    expect(schedRes.scheduled).toBe(true);
+
+    const job = await queue.getJob(schedRes.jobId);
+    expect(job.data.expectedDispatchGeneration).toBe(4);
+    expect(job.data.expectedRetryCount).toBe(2);
+
+    // If order dispatchGeneration changes before job runs, stale recovery job is rejected
+    await Order.updateOne({ id: orderId }, { $set: { dispatchGeneration: 5 } });
+    const staleOutcome = await dispatchService.dispatchOrder(orderId, {
+      expectedDispatchGeneration: job.data.expectedDispatchGeneration,
+      expectedRetryCount: job.data.expectedRetryCount,
+      scheduleQueueJobs: false,
+    });
+    expect(staleOutcome.dispatched).toBe(false);
+    expect(staleOutcome.reason).toBe('STALE_DISPATCH_GENERATION');
+
+    // Premature job cannot bypass active nextDispatchRetryAt cooldown
+    await Order.updateOne(
+      { id: orderId },
+      { $set: { nextDispatchRetryAt: new Date(Date.now() + 10_000) } }
+    );
+    const cooldownOutcome = await dispatchService.dispatchOrder(orderId, {
+      expectedDispatchGeneration: 5,
+      expectedRetryCount: 2,
+      scheduleQueueJobs: false,
+    });
+    expect(cooldownOutcome.dispatched).toBe(false);
+    expect(cooldownOutcome.reason).toBe('RETRY_COOLDOWN_ACTIVE');
+    expect(await Offer.countDocuments({ orderId, status: 'PENDING' })).toBe(0);
   });
 });

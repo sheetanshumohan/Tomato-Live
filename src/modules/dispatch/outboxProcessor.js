@@ -49,11 +49,20 @@ async function processOutboxOnce(options = {}) {
     }
 
     try {
+      const orderSnapshot = await Order.findOne({ id: event.aggregateId })
+        .select('dispatchGeneration dispatchRetryCount')
+        .lean();
+      const expectedDispatchGeneration = orderSnapshot ? (orderSnapshot.dispatchGeneration || 0) : 0;
+      const expectedRetryCount = orderSnapshot ? (orderSnapshot.dispatchRetryCount || 0) : 0;
+
       await queue.add(
         'dispatch-order',
         {
           orderId: event.aggregateId,
           outboxEventId: event.id,
+          expectedDispatchGeneration,
+          expectedRetryCount,
+          retryCount: expectedRetryCount,
           offerExpiryMs: options.offerExpiryMs,
           searchRadiusKm: options.searchRadiusKm,
           retryDelayMs: options.retryDelayMs,
@@ -273,13 +282,20 @@ async function reconcileOrphanReadyOrders(options = {}) {
     }
 
     // Atomically increment dispatchGeneration so parallel reconcilers cannot duplicate work
+    const expectedGen = order.dispatchGeneration || 0;
+    const genFilter = {
+      id: order.id,
+      status: 'READY',
+      assignedRiderId: null,
+    };
+    if (expectedGen === 0) {
+      genFilter.$or = [{ dispatchGeneration: 0 }, { dispatchGeneration: { $exists: false } }];
+    } else {
+      genFilter.dispatchGeneration = expectedGen;
+    }
+
     const claimed = await Order.findOneAndUpdate(
-      {
-        id: order.id,
-        status: 'READY',
-        assignedRiderId: null,
-        dispatchGeneration: order.dispatchGeneration || 0,
-      },
+      genFilter,
       { $inc: { dispatchGeneration: 1 } },
       { returnDocument: 'after' }
     );
@@ -294,6 +310,7 @@ async function reconcileOrphanReadyOrders(options = {}) {
       {
         orderId: claimed.id,
         expectedDispatchGeneration: claimed.dispatchGeneration,
+        expectedRetryCount: claimed.dispatchRetryCount || 0,
         retryCount: claimed.dispatchRetryCount || 0,
         offerExpiryMs: options.offerExpiryMs,
         searchRadiusKm: options.searchRadiusKm,
