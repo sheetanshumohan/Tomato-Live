@@ -144,6 +144,8 @@ async function classifyDelay(orderId, options = {}) {
     };
   }
 
+  const prepThreshold =
+    options.prepDelayThresholdSeconds ?? env.SUPPORT_PREP_DELAY_THRESHOLD_SECONDS;
   const dispatchThreshold =
     options.dispatchDelayThresholdSeconds ?? env.SUPPORT_DISPATCH_DELAY_THRESHOLD_SECONDS;
   const pickupThreshold =
@@ -178,15 +180,49 @@ async function classifyDelay(orderId, options = {}) {
     };
   }
 
-  if (
-    (order.status === 'PLACED' && order.paymentStatus === 'SUCCEEDED') ||
-    order.status === 'ACCEPTED'
-  ) {
+  if (order.status === 'PLACED' && order.paymentStatus === 'SUCCEEDED') {
+    return {
+      reason: 'AWAITING_RESTAURANT_ACCEPTANCE',
+      stage: 'PLACED',
+      isDelayed: false,
+      evidence: [
+        'Order status is PLACED',
+        'Payment status is SUCCEEDED',
+        'Awaiting restaurant acceptance',
+      ],
+      timestamps,
+      confidence: 'HIGH',
+      sufficientData: true,
+    };
+  }
+
+  if (order.status === 'ACCEPTED') {
+    if (!transitionTs.acceptedAt) {
+      return {
+        reason: 'UNKNOWN_OR_INSUFFICIENT_DATA',
+        stage: 'ACCEPTED',
+        isDelayed: false,
+        evidence: [
+          'Order is ACCEPTED, but the ACCEPTED transition timestamp is missing',
+        ],
+        timestamps,
+        confidence: 'LOW',
+        sufficientData: false,
+      };
+    }
+
+    const acceptedMs = new Date(transitionTs.acceptedAt).getTime();
+    const elapsedSeconds = Math.max(0, Math.round((nowMs - acceptedMs) / 1000));
+    const isDelayed = elapsedSeconds > prepThreshold;
+
     return {
       reason: 'RESTAURANT_PREPARATION',
-      stage: order.status,
-      isDelayed: false,
-      evidence: [`Order status is ${order.status}`, `Payment status is ${order.paymentStatus}`],
+      stage: 'ACCEPTED',
+      isDelayed,
+      evidence: [
+        `Order accepted ${elapsedSeconds}s ago (preparation threshold: ${prepThreshold}s)`,
+        `Payment status is ${order.paymentStatus}`,
+      ],
       timestamps,
       confidence: 'HIGH',
       sufficientData: true,

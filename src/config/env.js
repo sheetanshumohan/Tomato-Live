@@ -43,6 +43,7 @@ const envSchema = z.object({
   AI_TIMEOUT_MS: z.coerce.number().int().positive().default(15000),
   AI_MAX_TOOL_ITERATIONS: z.coerce.number().int().min(1).max(10).default(4),
   AI_MAX_TOOL_CALLS: z.coerce.number().int().min(1).max(30).default(8),
+  SUPPORT_PREP_DELAY_THRESHOLD_SECONDS: z.coerce.number().int().positive().default(900),
   SUPPORT_DISPATCH_DELAY_THRESHOLD_SECONDS: z.coerce.number().int().positive().default(120),
   SUPPORT_PICKUP_DELAY_THRESHOLD_SECONDS: z.coerce.number().int().positive().default(600),
   SUPPORT_DELIVERY_DELAY_BUFFER_SECONDS: z.coerce.number().int().positive().default(300),

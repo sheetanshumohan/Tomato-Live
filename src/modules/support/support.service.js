@@ -107,7 +107,7 @@ function isLocationQuestion(message) {
 }
 
 function isDelayQuestion(message) {
-  return /\b(late|delay|delayed|why|slow|long|wait|waiting|stuck|issue|problem|taking)\b/i.test(
+  return /\b(late|delay|delayed|why|slow|long|wait|waiting|stuck|issue|problem|taking|overdue|behind|holdup|hold\s+up)\b|\b(hasn'?t|has\s+not|not)\s+arrived\b/i.test(
     message
   );
 }
