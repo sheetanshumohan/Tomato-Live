@@ -34,7 +34,7 @@ const BASE_URL = `http://127.0.0.1:${BENCHMARK_PORT}`;
 const CITY_CENTER = { lat: 27.1767, lng: 78.0081 };
 
 const REDIS_BENCHMARK_PATTERNS = [
-  'rider:geo',
+  'riders:geo',
   'rider:heartbeat:*',
   'rider:offers:*',
   'order:tracking:*',
