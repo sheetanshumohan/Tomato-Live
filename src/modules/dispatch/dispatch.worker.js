@@ -19,11 +19,13 @@ function createDispatchWorker(options = {}) {
         }
 
         return dispatchService.dispatchOrder(job.data.orderId, {
+          jobId: job.id,
           offerExpiryMs: job.data.offerExpiryMs,
           searchRadiusKm: job.data.searchRadiusKm,
           retryDelayMs: job.data.retryDelayMs,
           maxRetryDelayMs: job.data.maxRetryDelayMs,
           retryCount: job.data.retryCount,
+          expectedDispatchRound: job.data.expectedDispatchRound,
           expectedDispatchGeneration: job.data.expectedDispatchGeneration,
           expectedRetryCount: job.data.expectedRetryCount,
         });

@@ -35,6 +35,10 @@ const offerSchema = new mongoose.Schema(
       required: true,
       min: 1,
     },
+    dispatchRound: {
+      type: Number,
+      default: 0,
+    },
     expiryJobScheduledAt: {
       type: Date,
       default: null,

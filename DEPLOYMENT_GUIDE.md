@@ -104,3 +104,4 @@ Set on **both** `tomato-live-api` and `tomato-live-worker`:
    ```
    Verifies live MongoDB Atlas replica-set transaction commit/rollback, Redis `PING`, `GEOADD`/`GEOSEARCH`, Pub/Sub, and BullMQ delayed job execution against the actual deployed connections. (This functional smoke test confirms connectivity and transaction support; it does not benchmark production-scale database performance.)
 4. **Never run `npm run benchmark:dispatch` against production** (`NODE_ENV=production` and non-loopback/non-`tomato_live_benchmark` targets are blocked by safety guards).
+5. **Legacy `READY` Order Reconciliation:** Pre-existing `READY` orders missing `dispatchRound`, `dispatchRetryCount`, or `nextDispatchRetryAt` are handled automatically on the next outbox/reconciler cycle (missing fields default to `0`/`null`, and atomic CAS updates initialize them without manual database edits).

@@ -13,6 +13,10 @@ const etaService = require('../tracking/eta.service');
 
 const ACTIVE_BULLMQ_STATES = new Set(['waiting', 'delayed', 'active', 'prioritized']);
 
+function logDispatchOutcome(entry) {
+  console.info('[Dispatch]', JSON.stringify(entry));
+}
+
 function hasValidLocation(location) {
   return (
     location &&
@@ -267,6 +271,7 @@ async function scheduleNextDispatchJob(expiredOffer, options = {}) {
   }
 
   const generation = freshOffer.nextDispatchGeneration || 0;
+  const orderDispatchRound = order.dispatchRound || 0;
   const orderDispatchGeneration = order.dispatchGeneration || 0;
   const orderRetryCount = order.dispatchRetryCount || 0;
 
@@ -277,6 +282,7 @@ async function scheduleNextDispatchJob(expiredOffer, options = {}) {
     jobName: 'dispatch-order',
     data: {
       orderId: freshOffer.orderId,
+      expectedDispatchRound: orderDispatchRound,
       expectedDispatchGeneration: orderDispatchGeneration,
       expectedRetryCount: orderRetryCount,
       retryCount: orderRetryCount,
@@ -354,11 +360,39 @@ async function dispatchOrder(orderId, options = {}) {
   const retryCount = options.retryCount ?? 0;
 
   const order = await Order.findOne({ id: orderId }).lean();
+  const baseLog = {
+    orderId,
+    jobId: options.jobId || null,
+    dispatchRound: order ? (order.dispatchRound || 0) : null,
+    dispatchGeneration: order ? (order.dispatchGeneration || 0) : null,
+    retryCount: order ? (order.dispatchRetryCount || 0) : retryCount,
+    nearbyRiderCount: 0,
+    onlineRiderCount: 0,
+    databaseEligibleRiderCount: 0,
+    previouslyAttemptedInRoundCount: 0,
+    excludedReason: null,
+    selectedRiderId: null,
+    nextDispatchRetryAt: order?.nextDispatchRetryAt ? new Date(order.nextDispatchRetryAt).toISOString() : null,
+  };
+
   if (!order) {
+    logDispatchOutcome({ ...baseLog, outcome: 'ORDER_NOT_FOUND' });
     return { dispatched: false, reason: 'ORDER_NOT_FOUND' };
   }
   if (order.status !== 'READY' || order.assignedRiderId !== null) {
+    logDispatchOutcome({ ...baseLog, outcome: 'ORDER_NOT_ELIGIBLE' });
     return { dispatched: false, reason: 'ORDER_NOT_ELIGIBLE' };
+  }
+
+  const currentRound = order.dispatchRound || 0;
+
+  if (
+    options.expectedDispatchRound !== undefined &&
+    options.expectedDispatchRound !== null &&
+    currentRound !== options.expectedDispatchRound
+  ) {
+    logDispatchOutcome({ ...baseLog, outcome: 'STALE_DISPATCH_ROUND' });
+    return { dispatched: false, reason: 'STALE_DISPATCH_ROUND' };
   }
 
   if (
@@ -366,6 +400,7 @@ async function dispatchOrder(orderId, options = {}) {
     options.expectedDispatchGeneration !== null &&
     (order.dispatchGeneration || 0) !== options.expectedDispatchGeneration
   ) {
+    logDispatchOutcome({ ...baseLog, outcome: 'STALE_DISPATCH_GENERATION' });
     return { dispatched: false, reason: 'STALE_DISPATCH_GENERATION' };
   }
 
@@ -374,10 +409,12 @@ async function dispatchOrder(orderId, options = {}) {
     options.expectedRetryCount !== null &&
     (order.dispatchRetryCount || 0) !== options.expectedRetryCount
   ) {
+    logDispatchOutcome({ ...baseLog, outcome: 'STALE_RETRY_GENERATION' });
     return { dispatched: false, reason: 'STALE_RETRY_GENERATION' };
   }
 
   if (order.nextDispatchRetryAt && new Date(order.nextDispatchRetryAt).getTime() > Date.now()) {
+    logDispatchOutcome({ ...baseLog, outcome: 'RETRY_COOLDOWN_ACTIVE' });
     return {
       dispatched: false,
       reason: 'RETRY_COOLDOWN_ACTIVE',
@@ -387,36 +424,71 @@ async function dispatchOrder(orderId, options = {}) {
 
   const existingPending = await Offer.findOne({ orderId, status: 'PENDING' }).lean();
   if (existingPending) {
+    logDispatchOutcome({ ...baseLog, outcome: 'PENDING_OFFER_EXISTS' });
     return { dispatched: false, reason: 'PENDING_OFFER_EXISTS', offerId: existingPending.offerId };
   }
 
   const restaurant = await User.findOne({ id: order.restaurantId, role: 'restaurant' }).lean();
   if (!restaurant || !hasValidLocation(restaurant.location)) {
+    logDispatchOutcome({ ...baseLog, outcome: 'INVALID_RESTAURANT_LOCATION' });
     return { dispatched: false, reason: 'INVALID_RESTAURANT_LOCATION' };
   }
 
   const { lat, lng } = restaurant.location;
   const nearbyOnline = await findNearbyOnlineRiders({ lng, lat, radiusKm: searchRadiusKm });
-  const previouslyOfferedIds = new Set(await Offer.distinct('riderId', { orderId }));
+  const nearbyIds = nearbyOnline.map((r) => r.riderId);
+  const distanceByRider = new Map(nearbyOnline.map((r) => [r.riderId, r.distanceKm ?? 0]));
 
-  const candidateIds = nearbyOnline
-    .map((r) => r.riderId)
-    .filter((id) => !previouslyOfferedIds.has(id));
+  const eligibleUsers = nearbyIds.length > 0
+    ? await User.find({
+        id: { $in: nearbyIds },
+        role: 'rider',
+        isAvailable: true,
+        $expr: {
+          $lt: [{ $add: ['$activeOrderCount', '$reservedOrderCount'] }, '$riderCapacity'],
+        },
+      }).lean()
+    : [];
+
+  const eligibleSet = new Set(eligibleUsers.map((u) => u.id));
+  const allOrderOffers = await Offer.find({ orderId })
+    .select('riderId dispatchRound createdAt')
+    .lean();
+
+  const attemptedInRoundIds = new Set();
+  const lastOfferedAtByRider = new Map();
+  for (const off of allOrderOffers) {
+    if ((off.dispatchRound || 0) === currentRound) {
+      attemptedInRoundIds.add(off.riderId);
+    }
+    const ts = off.createdAt ? new Date(off.createdAt).getTime() : 0;
+    const prev = lastOfferedAtByRider.get(off.riderId) || 0;
+    if (ts > prev) {
+      lastOfferedAtByRider.set(off.riderId, ts);
+    }
+  }
+
+  const candidateIds = nearbyIds
+    .filter((id) => eligibleSet.has(id) && !attemptedInRoundIds.has(id))
+    .sort((a, b) => {
+      const lastA = lastOfferedAtByRider.get(a) || 0;
+      const lastB = lastOfferedAtByRider.get(b) || 0;
+      if (lastA !== lastB) return lastA - lastB;
+      return (distanceByRider.get(a) || 0) - (distanceByRider.get(b) || 0);
+    });
+
+  const diag = {
+    ...baseLog,
+    nearbyRiderCount: nearbyOnline.length,
+    onlineRiderCount: nearbyOnline.length,
+    databaseEligibleRiderCount: eligibleUsers.length,
+    previouslyAttemptedInRoundCount: attemptedInRoundIds.size,
+  };
 
   let createdOffer = null;
 
   if (candidateIds.length > 0) {
-    const eligibleUsers = await User.find({
-      id: { $in: candidateIds },
-      role: 'rider',
-      isAvailable: true,
-      $expr: {
-        $lt: [{ $add: ['$activeOrderCount', '$reservedOrderCount'] }, '$riderCapacity'],
-      },
-    }).lean();
-
-    const eligibleSet = new Set(eligibleUsers.map((u) => u.id));
-    const orderedCandidates = candidateIds.filter((id) => eligibleSet.has(id));
+    const orderedCandidates = candidateIds;
 
     const orderLockFilter = {
       id: orderId,
@@ -424,6 +496,13 @@ async function dispatchOrder(orderId, options = {}) {
       assignedRiderId: null,
     };
     const andClauses = [];
+    if (currentRound === 0) {
+      andClauses.push({
+        $or: [{ dispatchRound: 0 }, { dispatchRound: { $exists: false } }],
+      });
+    } else {
+      andClauses.push({ dispatchRound: currentRound });
+    }
     if (
       options.expectedDispatchGeneration !== undefined &&
       options.expectedDispatchGeneration !== null
@@ -464,6 +543,10 @@ async function dispatchOrder(orderId, options = {}) {
           if (!lockedOrder) {
             const current = await Order.findOne({ id: orderId }).session(session).lean();
             if (current && current.status === 'READY' && current.assignedRiderId === null) {
+              if ((current.dispatchRound || 0) !== currentRound) {
+                attemptOutcome = { dispatched: false, reason: 'STALE_DISPATCH_ROUND' };
+                return;
+              }
               if (
                 options.expectedDispatchGeneration !== undefined &&
                 options.expectedDispatchGeneration !== null &&
@@ -515,6 +598,7 @@ async function dispatchOrder(orderId, options = {}) {
                 status: 'PENDING',
                 expiresAt,
                 attemptNumber: priorCount + 1,
+                dispatchRound: currentRound,
               },
             ],
             { session }
@@ -538,6 +622,7 @@ async function dispatchOrder(orderId, options = {}) {
 
         if (attemptOutcome) {
           if (!attemptOutcome.dispatched) {
+            logDispatchOutcome({ ...diag, outcome: attemptOutcome.reason });
             return attemptOutcome;
           }
           break;
@@ -547,6 +632,7 @@ async function dispatchOrder(orderId, options = {}) {
           continue;
         }
         if (err && err.code === 11000) {
+          logDispatchOutcome({ ...diag, outcome: 'CONCURRENT_PENDING_OFFER' });
           return { dispatched: false, reason: 'CONCURRENT_PENDING_OFFER' };
         }
         throw err;
@@ -574,7 +660,30 @@ async function dispatchOrder(orderId, options = {}) {
       });
     }
 
+    logDispatchOutcome({
+      ...diag,
+      selectedRiderId: createdOffer.riderId,
+      outcome: 'OFFER_CREATED',
+      nextDispatchRetryAt: null,
+    });
     return { dispatched: true, offer: createdOffer };
+  }
+
+  let failureReason = 'NO_ELIGIBLE_RIDERS';
+  let shouldAdvanceRound = false;
+
+  if (nearbyOnline.length === 0) {
+    failureReason = 'NO_ONLINE_RIDERS';
+  } else if (eligibleUsers.length === 0) {
+    failureReason = 'NO_CAPACITY';
+  } else if (candidateIds.length === 0) {
+    const pendingExists = await Offer.exists({ orderId, status: 'PENDING' });
+    if (pendingExists) {
+      logDispatchOutcome({ ...diag, outcome: 'PENDING_OFFER_EXISTS' });
+      return { dispatched: false, reason: 'PENDING_OFFER_EXISTS' };
+    }
+    failureReason = 'ROUND_EXHAUSTED';
+    shouldAdvanceRound = true;
   }
 
   const currentRetryCount = order.dispatchRetryCount ?? 0;
@@ -584,45 +693,59 @@ async function dispatchOrder(orderId, options = {}) {
   );
   const nextRetryAt = new Date(Date.now() + nextDelay);
 
-  const retryFilter = {
-    id: orderId,
-    status: 'READY',
-    assignedRiderId: null,
-  };
+  const retryAndClauses = [];
   if (currentRetryCount === 0) {
-    retryFilter.$or = [
-      { dispatchRetryCount: 0 },
-      { dispatchRetryCount: { $exists: false } },
-    ];
+    retryAndClauses.push({
+      $or: [{ dispatchRetryCount: 0 }, { dispatchRetryCount: { $exists: false } }],
+    });
   } else {
-    retryFilter.dispatchRetryCount = currentRetryCount;
+    retryAndClauses.push({ dispatchRetryCount: currentRetryCount });
+  }
+  if (currentRound === 0) {
+    retryAndClauses.push({
+      $or: [{ dispatchRound: 0 }, { dispatchRound: { $exists: false } }],
+    });
+  } else {
+    retryAndClauses.push({ dispatchRound: currentRound });
   }
 
+  const retryUpdate = {
+    $set: { nextDispatchRetryAt: nextRetryAt },
+    $inc: shouldAdvanceRound
+      ? { dispatchRetryCount: 1, dispatchRound: 1 }
+      : { dispatchRetryCount: 1 },
+  };
+
   const claimedRetry = await Order.findOneAndUpdate(
-    retryFilter,
     {
-      $set: { nextDispatchRetryAt: nextRetryAt },
-      $inc: { dispatchRetryCount: 1 },
+      id: orderId,
+      status: 'READY',
+      assignedRiderId: null,
+      $and: retryAndClauses,
     },
+    retryUpdate,
     { returnDocument: 'after' }
   );
 
   if (!claimedRetry) {
+    logDispatchOutcome({ ...diag, outcome: 'RETRY_ALREADY_CLAIMED' });
     return { dispatched: false, reason: 'RETRY_ALREADY_CLAIMED' };
   }
 
   if (scheduleQueueJobs) {
     const queue = options.queue || getDispatchQueue();
     const gen = claimedRetry.dispatchGeneration || 0;
+    const targetRound = claimedRetry.dispatchRound || 0;
     const retryStep = claimedRetry.dispatchRetryCount;
     await ensureBullMQJobScheduled({
       queue,
-      baseJobId: `dispatch-retry-${orderId}-gen-${gen}-r-${retryStep}`,
+      baseJobId: `dispatch-retry-${orderId}-round-${targetRound}-gen-${gen}-r-${retryStep}`,
       generation: 0,
       jobName: 'dispatch-order',
       data: {
         orderId,
         retryCount: retryStep,
+        expectedDispatchRound: targetRound,
         expectedDispatchGeneration: gen,
         expectedRetryCount: retryStep,
         offerExpiryMs,
@@ -634,9 +757,19 @@ async function dispatchOrder(orderId, options = {}) {
     });
   }
 
+  logDispatchOutcome({
+    ...diag,
+    dispatchRound: claimedRetry.dispatchRound || 0,
+    retryCount: claimedRetry.dispatchRetryCount,
+    excludedReason: failureReason,
+    outcome: failureReason,
+    nextDispatchRetryAt: nextRetryAt.toISOString(),
+  });
+
   return {
     dispatched: false,
-    reason: 'NO_ELIGIBLE_RIDERS',
+    reason: failureReason,
+    dispatchRound: claimedRetry.dispatchRound || 0,
     retryDelayMs: nextDelay,
     retryCount: claimedRetry.dispatchRetryCount,
     nextDispatchRetryAt: nextRetryAt.toISOString(),

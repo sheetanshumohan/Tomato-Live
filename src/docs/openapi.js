@@ -597,6 +597,8 @@ const openApiSpec = {
       post: {
         tags: ['Riders'],
         summary: 'Update rider GPS coordinates in Redis GEO + 60s heartbeat',
+        description:
+          'Rider clients must send GPS updates approximately every 5 seconds. Each update refreshes the 60-second Redis heartbeat TTL; riders silent for 60 seconds are excluded from dispatch until a fresh location update arrives.',
         security: [{ BearerAuth: [] }],
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
         requestBody: {

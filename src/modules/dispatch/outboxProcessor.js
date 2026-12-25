@@ -50,8 +50,9 @@ async function processOutboxOnce(options = {}) {
 
     try {
       const orderSnapshot = await Order.findOne({ id: event.aggregateId })
-        .select('dispatchGeneration dispatchRetryCount')
+        .select('dispatchRound dispatchGeneration dispatchRetryCount')
         .lean();
+      const expectedDispatchRound = orderSnapshot ? (orderSnapshot.dispatchRound || 0) : 0;
       const expectedDispatchGeneration = orderSnapshot ? (orderSnapshot.dispatchGeneration || 0) : 0;
       const expectedRetryCount = orderSnapshot ? (orderSnapshot.dispatchRetryCount || 0) : 0;
 
@@ -60,6 +61,7 @@ async function processOutboxOnce(options = {}) {
         {
           orderId: event.aggregateId,
           outboxEventId: event.id,
+          expectedDispatchRound,
           expectedDispatchGeneration,
           expectedRetryCount,
           retryCount: expectedRetryCount,
@@ -260,6 +262,22 @@ async function reconcileOrphanReadyOrders(options = {}) {
       continue;
     }
 
+    const readyAgeSeconds = Math.floor((now.getTime() - new Date(order.updatedAt || order.createdAt).getTime()) / 1000);
+    if (readyAgeSeconds >= env.SUPPORT_DISPATCH_DELAY_THRESHOLD_SECONDS) {
+      console.warn(
+        '[DispatchAlert]',
+        JSON.stringify({
+          event: 'DISPATCH_UNASSIGNED_ALERT',
+          orderId: order.id,
+          dispatchRound: order.dispatchRound || 0,
+          dispatchGeneration: order.dispatchGeneration || 0,
+          retryCount: order.dispatchRetryCount || 0,
+          readyAgeSeconds,
+          nextDispatchRetryAt: order.nextDispatchRetryAt || null,
+        })
+      );
+    }
+
     if (order.nextDispatchRetryAt && new Date(order.nextDispatchRetryAt).getTime() > now.getTime()) {
       continue;
     }
@@ -309,6 +327,7 @@ async function reconcileOrphanReadyOrders(options = {}) {
       'dispatch-order',
       {
         orderId: claimed.id,
+        expectedDispatchRound: claimed.dispatchRound || 0,
         expectedDispatchGeneration: claimed.dispatchGeneration,
         expectedRetryCount: claimed.dispatchRetryCount || 0,
         retryCount: claimed.dispatchRetryCount || 0,

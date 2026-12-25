@@ -4,6 +4,7 @@ import { createRequire } from 'module';
 const require = createRequire(import.meta.url);
 const request = require('supertest');
 const crypto = require('crypto');
+const mongoose = require('mongoose');
 
 process.env.NODE_ENV = 'test';
 process.env.ENABLE_EVAL_ACTORS = 'true';
@@ -232,14 +233,17 @@ describe('Phase 4.3.1 — Dispatch Retry Generation Churn & Durable Backoff', ()
       await dummyWorker.close();
     }
 
-    // Now run dispatchOrder twice with NO_ELIGIBLE_RIDERS (no other riders exist)
+    // Rider 1 goes offline so consecutive retries exercise exponential backoff despite retained legacy completed job
+    await getRedisClient().del(`${ridersService.RIDER_HEARTBEAT_PREFIX}${riders[0].id}`);
+
+    // Now run dispatchOrder twice with NO_ONLINE_RIDERS
     const res1 = await dispatchService.dispatchOrder(orderId, {
       queue,
       retryDelayMs: 3000,
       maxRetryDelayMs: 30000,
     });
     expect(res1.dispatched).toBe(false);
-    expect(res1.reason).toBe('NO_ELIGIBLE_RIDERS');
+    expect(res1.reason).toBe('NO_ONLINE_RIDERS');
     expect(res1.retryCount).toBe(1);
     expect(res1.retryDelayMs).toBe(3000);
 
@@ -259,8 +263,8 @@ describe('Phase 4.3.1 — Dispatch Retry Generation Churn & Durable Backoff', ()
       (j) => j && j.name === 'dispatch-order' && j.data?.orderId === orderId
     );
     expect(delayedJobs.length).toBe(2);
-    expect(delayedJobs.some((j) => j.id === `dispatch-retry-${orderId}-gen-0-r-1`)).toBe(true);
-    expect(delayedJobs.some((j) => j.id === `dispatch-retry-${orderId}-gen-0-r-2`)).toBe(true);
+    expect(delayedJobs.some((j) => j.id === `dispatch-retry-${orderId}-round-0-gen-0-r-1`)).toBe(true);
+    expect(delayedJobs.some((j) => j.id === `dispatch-retry-${orderId}-round-0-gen-0-r-2`)).toBe(true);
   });
 
   it('10. rejects stale dispatchGeneration and stale retryCount jobs without creating offers', async () => {
@@ -421,7 +425,7 @@ describe('Phase 4.3.1 — Dispatch Retry Generation Churn & Durable Backoff', ()
     });
 
     expect(res.dispatched).toBe(false);
-    expect(res.reason).toBe('NO_ELIGIBLE_RIDERS');
+    expect(res.reason).toBe('NO_ONLINE_RIDERS');
     expect(res.retryCount).toBe(1);
 
     const rawAfter = await Order.collection.findOne({ id: legacyOrderId });
@@ -432,7 +436,7 @@ describe('Phase 4.3.1 — Dispatch Retry Generation Churn & Durable Backoff', ()
       (j) => j && j.name === 'dispatch-order' && j.data?.orderId === legacyOrderId
     );
     expect(delayed.length).toBe(1);
-    expect(delayed[0].id).toBe(`dispatch-retry-${legacyOrderId}-gen-0-r-1`);
+    expect(delayed[0].id).toBe(`dispatch-retry-${legacyOrderId}-round-0-gen-0-r-1`);
   });
 
   it('15. Phase 4.3.2: scheduleNextDispatchJob carries expectedDispatchGeneration/expectedRetryCount and premature cooldown is enforced', async () => {
@@ -493,10 +497,10 @@ describe('Phase 4.3.1 — Dispatch Retry Generation Churn & Durable Backoff', ()
     await Order.updateOne({ id: orderId }, { $set: { dispatchGeneration: 2, dispatchRetryCount: 1 } });
 
     // Case A: dispatchGeneration bumps after initial Order.findOne read, before transaction
-    const origDistinct = Offer.distinct.bind(Offer);
-    const spyA = vi.spyOn(Offer, 'distinct').mockImplementationOnce(async (...args) => {
+    const origStartSession = mongoose.startSession.bind(mongoose);
+    const spyA = vi.spyOn(mongoose, 'startSession').mockImplementationOnce(async (...args) => {
       await Order.updateOne({ id: orderId }, { $set: { dispatchGeneration: 3 } });
-      return origDistinct(...args);
+      return origStartSession(...args);
     });
 
     const resA = await dispatchService.dispatchOrder(orderId, {
@@ -512,9 +516,9 @@ describe('Phase 4.3.1 — Dispatch Retry Generation Churn & Durable Backoff', ()
     expect((await User.findOne({ id: riders[0].id }).lean()).reservedOrderCount).toBe(0);
 
     // Case B: dispatchRetryCount bumps after initial Order.findOne read, before transaction
-    const spyB = vi.spyOn(Offer, 'distinct').mockImplementationOnce(async (...args) => {
+    const spyB = vi.spyOn(mongoose, 'startSession').mockImplementationOnce(async (...args) => {
       await Order.updateOne({ id: orderId }, { $set: { dispatchRetryCount: 2 } });
-      return origDistinct(...args);
+      return origStartSession(...args);
     });
 
     const resB = await dispatchService.dispatchOrder(orderId, {
@@ -543,11 +547,10 @@ describe('Phase 4.3.1 — Dispatch Retry Generation Churn & Durable Backoff', ()
     );
 
     // Rider passes initial User.find eligibility, then becomes full before transaction reservation
-    const origDistinct = Offer.distinct.bind(Offer);
-    const spy = vi.spyOn(Offer, 'distinct').mockImplementationOnce(async (...args) => {
-      const res = await origDistinct(...args);
+    const origStartSession = mongoose.startSession.bind(mongoose);
+    const spy = vi.spyOn(mongoose, 'startSession').mockImplementationOnce(async (...args) => {
       await User.updateOne({ id: riders[0].id }, { $set: { reservedOrderCount: 1 } });
-      return res;
+      return origStartSession(...args);
     });
 
     const queue = getDispatchQueue();
@@ -573,7 +576,7 @@ describe('Phase 4.3.1 — Dispatch Retry Generation Churn & Durable Backoff', ()
       (j) => j && j.name === 'dispatch-order' && j.data?.orderId === orderId
     );
     expect(delayed.length).toBe(1);
-    expect(delayed[0].id).toBe(`dispatch-retry-${orderId}-gen-0-r-2`);
+    expect(delayed[0].id).toBe(`dispatch-retry-${orderId}-round-0-gen-0-r-2`);
   });
 
   it('18. Phase 4.3.3: concurrent dispatch jobs cannot create duplicate pending offers or over-reserve capacity', async () => {
