@@ -1,6 +1,7 @@
 const env = require('../../config/env');
 const { getRedisClient } = require('../../config/redis');
 const { Offer } = require('../../models/Offer');
+const { Batch } = require('../../models/Batch');
 const { Order } = require('../../models/Order');
 const { AppError } = require('../../middleware/errorHandler');
 const etaService = require('../tracking/eta.service');
@@ -119,6 +120,30 @@ async function findNearbyOnlineRiders({ lng, lat, radiusKm = env.DISPATCH_SEARCH
   return onlineRiders;
 }
 
+async function formatOffersWithBatchMetadata(offers) {
+  const batchIds = [...new Set(offers.map((o) => o.batchId).filter(Boolean))];
+  const batches =
+    batchIds.length > 0
+      ? await Batch.find({ batchId: { $in: batchIds } }).lean()
+      : [];
+  const batchMap = new Map(batches.map((b) => [b.batchId, b]));
+
+  return offers.map((o) => {
+    const base = {
+      offer_id: o.offerId,
+      order_id: o.orderId,
+    };
+    if (o.batchId && batchMap.has(o.batchId)) {
+      const b = batchMap.get(o.batchId);
+      base.batch_id = b.batchId;
+      base.order_ids = b.orderIds;
+      base.stops = b.stops;
+      base.total_route_distance_km = b.totalRouteDistanceKm;
+    }
+    return base;
+  });
+}
+
 async function getRiderPendingOffers(riderId, user) {
   assertRiderSelfOrAdmin(riderId, user);
 
@@ -132,10 +157,7 @@ async function getRiderPendingOffers(riderId, user) {
     .lean();
 
   return {
-    offers: offers.map((o) => ({
-      offer_id: o.offerId,
-      order_id: o.orderId,
-    })),
+    offers: await formatOffersWithBatchMetadata(offers),
   };
 }
 

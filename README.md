@@ -370,7 +370,7 @@ The endpoint returns `riders` (`id`, `token`, `capacity`), `restaurants` (`id`, 
 ## Q. Testing & Benchmark Results
 
 ### Automated Regression Suite (`npm test`)
-- **Result:** `28` test files passed, `254` tests passed, `0` failed (`263.22s`).
+- **Test Count:** `32` test files (`288` tests) covering Phases 1–5.3 (Redis rate limiting, surge-aware dispatch, and two-order rider batching).
 - Runs against real MongoDB replica set (`rs0`) and Redis (mocking only external LLM HTTP calls in AI tests).
 
 ### Isolated Local Dispatch Benchmark (`npm run benchmark:dispatch`)
@@ -413,7 +413,7 @@ AI coding assistants were used during development for:
 - **Refund Endpoint Not Implemented:** `REFUNDED` status exists in the `Order` model, but no refund API or payment-gateway reversal workflow is implemented.
 - **Delayed Expiry Job Cleanup:** BullMQ delayed `expire-offer` jobs for offers that are accepted early remain in Redis `delayed` state until their 30s timer fires (where `expireOffer()` safely treats them as no-ops), rather than being cancelled on acceptance.
 - **AI Delay Classification Edge Cases:** External live LLM provider behavior depends on the configured `AI_API_KEY` / model and should be re-verified whenever changing providers or prompts.
-- **Future Enhancements (Not Implemented):** Rate limiting middleware, surge-aware dispatch pricing/prioritization, and multi-order route batching for a single rider.
+- **Future Enhancements (Not Implemented):** Surge customer pricing, multi-order batching larger than two orders, and road-network routing ETA.
 
 ---
 

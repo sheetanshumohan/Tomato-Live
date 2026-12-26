@@ -36,6 +36,15 @@ const orderSchema = new mongoose.Schema(
       default: null,
       index: true,
     },
+    batchId: {
+      type: String,
+      default: null,
+      index: true,
+    },
+    batchStopSequence: {
+      type: Number,
+      default: null,
+    },
     items: {
       type: [orderItemSchema],
       required: true,

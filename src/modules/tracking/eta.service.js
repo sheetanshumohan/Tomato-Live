@@ -1,6 +1,7 @@
 const env = require('../../config/env');
 const { getRedisClient } = require('../../config/redis');
 const { User } = require('../../models/User');
+const { Batch } = require('../../models/Batch');
 
 const EARTH_RADIUS_KM = 6371;
 const RIDERS_GEO_KEY = 'riders:geo';
@@ -166,12 +167,39 @@ async function calculateOrderEta(order, riderLocationOverride = null, options = 
     };
   }
 
-  const distanceKm = calculateHaversineDistanceKm(
+  let distanceKm = calculateHaversineDistanceKm(
     riderLoc.location.lat,
     riderLoc.location.lng,
     target.location.lat,
     target.location.lng
   );
+  let routeMode = 'direct';
+
+  if (order.batchId && order.status === 'PICKED_UP' && order.batchStopSequence === 2) {
+    const batch = await Batch.findOne({ batchId: order.batchId }).lean();
+    const stop1 = batch?.stops?.find((s) => s.sequence === 1);
+    if (
+      stop1 &&
+      stop1.status !== 'DELIVERED' &&
+      stop1.status !== 'CANCELLED' &&
+      hasValidCoords(stop1.location)
+    ) {
+      const leg1 = calculateHaversineDistanceKm(
+        riderLoc.location.lat,
+        riderLoc.location.lng,
+        stop1.location.lat,
+        stop1.location.lng
+      );
+      const leg2 = calculateHaversineDistanceKm(
+        stop1.location.lat,
+        stop1.location.lng,
+        target.location.lat,
+        target.location.lng
+      );
+      distanceKm = leg1 + leg2;
+      routeMode = 'batched_multi_stop';
+    }
+  }
 
   const hours = distanceKm / averageSpeedKmh;
   const etaSeconds = Math.round(hours * 3600);
@@ -185,6 +213,7 @@ async function calculateOrderEta(order, riderLocationOverride = null, options = 
     etaSeconds,
     averageSpeedKmh,
     estimateType: 'straight_line_haversine',
+    ...(order.batchId ? { routeMode, batchStopSequence: order.batchStopSequence || null } : {}),
     calculatedAt,
   };
 }

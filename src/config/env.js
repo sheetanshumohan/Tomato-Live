@@ -30,6 +30,14 @@ const envSchema = z.object({
   DISPATCH_SURGE_HIGH_RATIO: z.coerce.number().positive().default(2.5),
   DISPATCH_SURGE_ELEVATED_MULTIPLIER: z.coerce.number().min(1).default(1.25),
   DISPATCH_SURGE_HIGH_MULTIPLIER: z.coerce.number().min(1).default(1.5),
+
+  // Phase 5.3: Two-Order Rider Batching
+  DISPATCH_BATCHING_ENABLED: z
+    .string()
+    .optional()
+    .transform((val) => (val === undefined ? true : val !== 'false' && val !== '0')),
+  DISPATCH_BATCH_MAX_STOP_GAP_KM: z.coerce.number().positive().default(3),
+  DISPATCH_BATCH_MAX_DETOUR_KM: z.coerce.number().positive().default(3),
   RIDER_HEARTBEAT_TTL_SECONDS: z.coerce.number().int().positive().default(60),
   OFFER_EXPIRY_MS: z.coerce.number().int().positive().default(30000),
   OUTBOX_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(500),

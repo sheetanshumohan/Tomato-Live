@@ -556,17 +556,19 @@ Measured via `scripts/dispatch-benchmark.js` against **dedicated local Docker Mo
   - *Redis unavailable:* `/health` returns `503 degraded`; `updateRiderLocation` fails fast (`503`); tracking events stored in `OutboxEvent` retry via worker.
   - *MongoDB unavailable:* `/health` returns `503 degraded`; transactions abort cleanly with no partial state.
   - *AI provider timeout/missing key:* Returns `503` without fabricating order facts.
-  - *Current Gaps:* No refund endpoint/workflow; no HTTP rate limiting middleware; delayed `expire-offer` jobs remain in Redis until TTL.
+  - *Current Gaps:* No refund endpoint/workflow; delayed `expire-offer` jobs remain in Redis until TTL; batching is capped at 2 orders from the same restaurant.
 
 ---
 
-## V. Future Improvements
+## V. Phase 5 Additions & Future Improvements
 
-The following features are **not implemented** in the current codebase:
+Implemented in Phase 5 (`5.1`–`5.3`):
+- **Redis-Backed API Rate Limiting (`src/middleware/rateLimiter.js`):** Atomic Lua `INCR` + `PEXPIRE` fixed-window limiter keyed by IP (`login`/`register`) or authenticated `userId` (`orders`, `support`, `riders/location`), failing closed (`503`) on Redis unavailability.
+- **Surge-Aware Dispatch (`src/modules/dispatch/surge.service.js`):** Computes local `READY` unassigned demand vs. eligible base-radius supply (`surgeRatio = demand / max(supply, 1)`, with zero-supply positive-demand escalating to `HIGH`), expanding search radius (`10 km` → `12.5 km` → `15 km` cap) while sorting candidates strictly by nearest distance first.
+- **Two-Order Rider Batching (`src/models/Batch.js`, `src/modules/dispatch/batch.service.js`):** Pairs up to **2** paid `READY` unassigned orders from the same restaurant when `stopGapKm <= 3` and `detourKm <= 3` (Haversine), atomically reserves `2` rider capacity slots, orders stops by shortest route, accepts/expires both offers in one MongoDB transaction, supports independent pickup/delivery/cancellation, and computes multi-stop ETA for Stop 2 until Stop 1 completes.
 
+Remaining features **not implemented**:
 1. **Refund Workflow:** Payment reversal API and gateway integration for paid order cancellations.
-2. **HTTP Rate Limiting:** Per-IP / per-actor rate limiting middleware on auth, order, and support endpoints.
-3. **Surge-Aware Dispatch & Multi-Order Batching:** Dynamic surge pricing/prioritization and batching two orders along one rider route.
-4. **Delayed Expiry Job Cleanup:** Actively removing scheduled `expire-offer` jobs from BullMQ upon `acceptOffer()` or `CANCELLED`.
-5. **Road-Network ETA:** Integrating a routing engine (e.g., OSRM/Mapbox/Google Routes) instead of straight-line Haversine distance.
-6. **Extended Production Load & Live AI Verification:** Sustained 50,000 orders/day soak testing and multi-scenario live LLM delay-classification verification.
+2. **Batches > 2 Orders / Cross-Restaurant Batching:** Batching is capped at 2 orders from the same restaurant.
+3. **Delayed Expiry Job Cleanup:** Actively removing scheduled `expire-offer` jobs from BullMQ upon `acceptOffer()` or `CANCELLED`.
+4. **Road-Network ETA:** Integrating a routing engine instead of straight-line Haversine distance.

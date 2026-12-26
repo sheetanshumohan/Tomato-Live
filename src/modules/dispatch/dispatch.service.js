@@ -4,6 +4,7 @@ const { getRedisClient } = require('../../config/redis');
 const { Order } = require('../../models/Order');
 const { User } = require('../../models/User');
 const { Offer } = require('../../models/Offer');
+const { Batch } = require('../../models/Batch');
 const { OutboxEvent } = require('../../models/OutboxEvent');
 const { AppError } = require('../../middleware/errorHandler');
 const { findNearbyOnlineRiders } = require('../riders/riders.service');
@@ -11,6 +12,7 @@ const { getDispatchQueue } = require('./dispatch.queue');
 const trackingService = require('../tracking/tracking.service');
 const etaService = require('../tracking/eta.service');
 const surgeService = require('./surge.service');
+const batchService = require('./batch.service');
 
 const ACTIVE_BULLMQ_STATES = new Set(['waiting', 'delayed', 'active', 'prioritized']);
 
@@ -34,15 +36,27 @@ function hasValidLocation(location) {
 
 async function publishOfferNotification(offer) {
   const redis = getRedisClient();
+  const payload = {
+    type: 'OFFER_CREATED',
+    offer_id: offer.offerId,
+    order_id: offer.orderId,
+    rider_id: offer.riderId,
+    expires_at: offer.expiresAt,
+  };
+
+  if (offer.batchId) {
+    const batch = await Batch.findOne({ batchId: offer.batchId }).lean();
+    if (batch) {
+      payload.batch_id = batch.batchId;
+      payload.order_ids = batch.orderIds;
+      payload.stops = batch.stops;
+      payload.total_route_distance_km = batch.totalRouteDistanceKm;
+    }
+  }
+
   const subscriberCount = await redis.publish(
     `rider:offers:${offer.riderId}`,
-    JSON.stringify({
-      type: 'OFFER_CREATED',
-      offer_id: offer.offerId,
-      order_id: offer.orderId,
-      rider_id: offer.riderId,
-      expires_at: offer.expiresAt,
-    })
+    JSON.stringify(payload)
   );
 
   // Only mark delivered when at least one Redis subscriber actually received it;
@@ -466,13 +480,13 @@ async function dispatchOrder(orderId, options = {}) {
 
   const eligibleSet = new Set(eligibleUsers.map((u) => u.id));
   const allOrderOffers = await Offer.find({ orderId })
-    .select('riderId dispatchRound createdAt')
+    .select('riderId status dispatchRound createdAt')
     .lean();
 
   const attemptedInRoundIds = new Set();
   const lastOfferedAtByRider = new Map();
   for (const off of allOrderOffers) {
-    if ((off.dispatchRound || 0) === currentRound) {
+    if ((off.dispatchRound || 0) === currentRound && off.status !== 'CANCELLED') {
       attemptedInRoundIds.add(off.riderId);
     }
     const ts = off.createdAt ? new Date(off.createdAt).getTime() : 0;
@@ -549,6 +563,92 @@ async function dispatchOrder(orderId, options = {}) {
     }
     if (andClauses.length > 0) {
       orderLockFilter.$and = andClauses;
+    }
+
+    const batchingAllowed =
+      options.allowBatching !== false &&
+      env.DISPATCH_BATCHING_ENABLED &&
+      order.paymentStatus === 'SUCCEEDED' &&
+      !order.batchId;
+
+    if (batchingAllowed) {
+      const batchMatch = await batchService.findBatchPartner({
+        primaryOrder: order,
+        restaurantLocation: restaurant.location,
+        maxStopGapKm: options.maxStopGapKm,
+        maxDetourKm: options.maxDetourKm,
+      });
+
+      if (batchMatch) {
+        const eligibleById = new Map(eligibleUsers.map((u) => [u.id, u]));
+        const twoSlotCandidates = orderedCandidates.filter((id) => {
+          const u = eligibleById.get(id);
+          return u && u.riderCapacity - u.activeOrderCount - u.reservedOrderCount >= 2;
+        });
+
+        for (const riderId of twoSlotCandidates) {
+          try {
+            const batchCreated = await batchService.createBatchOffer({
+              orderA: order,
+              orderB: batchMatch.partnerOrder,
+              routePlan: batchMatch.routePlan,
+              riderId,
+              offerExpiryMs,
+              primaryOrderLockFilter: orderLockFilter,
+            });
+            if (batchCreated) {
+              createdOffer = batchCreated.primaryOffer;
+              for (const off of batchCreated.offers) {
+                try {
+                  await publishOfferNotification(off);
+                } catch {
+                  // Outbox/sync recovery handles missed notifications
+                }
+                if (scheduleQueueJobs) {
+                  await scheduleOfferExpiryJob(off, {
+                    offerExpiryMs,
+                    searchRadiusKm,
+                    retryDelayMs,
+                    maxRetryDelayMs,
+                  });
+                }
+              }
+              const selectedRiderDistanceKm = distanceByRider.get(createdOffer.riderId) ?? null;
+              logDispatchOutcome({
+                ...diag,
+                batchId: batchCreated.batch.batchId,
+                batchOrderIds: batchCreated.batch.orderIds,
+                selectedRiderId: createdOffer.riderId,
+                selectedRiderDistanceKm,
+                outcome: 'BATCH_OFFER_CREATED',
+                nextDispatchRetryAt: null,
+              });
+              return {
+                dispatched: true,
+                batched: true,
+                batch: batchCreated.batch,
+                offers: batchCreated.offers,
+                offer: createdOffer,
+                selectedRiderDistanceKm,
+                surge: surgeEval,
+              };
+            }
+          } catch (err) {
+            if (err && err.code === 'CANDIDATE_RIDER_UNAVAILABLE') {
+              continue;
+            }
+            if (
+              err &&
+              (err.code === 11000 ||
+                err.code === 'BATCH_PARTNER_UNAVAILABLE' ||
+                err.code === 'BATCH_ORDER_UNAVAILABLE')
+            ) {
+              break;
+            }
+            throw err;
+          }
+        }
+      }
     }
 
     for (const riderId of orderedCandidates) {
@@ -823,6 +923,15 @@ async function acceptOffer(riderId, offerId) {
         throw new AppError('Offer does not belong to this rider', 403, 'FORBIDDEN');
       }
 
+      if (existingOffer.batchId) {
+        result = await batchService.acceptBatchOffer({
+          riderId,
+          offer: existingOffer,
+          session,
+        });
+        return;
+      }
+
       const acceptedOffer = await Offer.findOneAndUpdate(
         {
           offerId,
@@ -904,7 +1013,26 @@ async function acceptOffer(riderId, offerId) {
       };
     });
 
-    if (result && result.order && result.outboxEvent) {
+    if (result && Array.isArray(result.outboxEvents)) {
+      for (let i = 0; i < result.outboxEvents.length; i += 1) {
+        const ev = result.outboxEvents[i];
+        const ord = result.orders[i];
+        const eta = await etaService.calculateOrderEta(ord);
+        const payload = { ...ev.payload, eta };
+        try {
+          await trackingService.publishTrackingEvent(ord.id, payload, {
+            throwOnError: true,
+          });
+          await OutboxEvent.updateOne(
+            { id: ev.id, status: 'PENDING' },
+            { $set: { status: 'PROCESSED', processedAt: new Date() } }
+          );
+        } catch {
+          // Leave PENDING for outboxProcessor retry
+        }
+      }
+      delete result.outboxEvents;
+    } else if (result && result.order && result.outboxEvent) {
       const eta = await etaService.calculateOrderEta(result.order);
       const payload = { ...result.outboxEvent.payload, eta };
       try {
@@ -931,9 +1059,28 @@ async function expireOffer(offerId, options = {}) {
   const scheduleQueueJobs = options.scheduleQueueJobs !== false;
   const session = await mongoose.startSession();
   let expiredOffer = null;
+  let expiredBatchOffers = null;
 
   try {
     await session.withTransaction(async () => {
+      const existing = await Offer.findOne({ offerId }).session(session);
+      if (!existing) {
+        return;
+      }
+
+      if (existing.batchId) {
+        const batchExpired = await batchService.expireBatchOffer({
+          offer: existing,
+          session,
+          expectedExpiryGeneration: options.expectedExpiryGeneration,
+        });
+        if (batchExpired) {
+          expiredBatchOffers = batchExpired.offers;
+          expiredOffer = batchExpired.offers[0] || null;
+        }
+        return;
+      }
+
       const now = new Date();
       const expiryQuery = {
         offerId,
@@ -980,6 +1127,15 @@ async function expireOffer(offerId, options = {}) {
 
   if (!expiredOffer) {
     return { expired: false };
+  }
+
+  if (expiredBatchOffers) {
+    if (scheduleQueueJobs) {
+      for (const bo of expiredBatchOffers) {
+        await scheduleNextDispatchJob(bo, options);
+      }
+    }
+    return { expired: true, batched: true, offers: expiredBatchOffers };
   }
 
   if (scheduleQueueJobs) {

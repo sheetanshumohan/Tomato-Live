@@ -3,6 +3,7 @@ const mongoose = require('mongoose');
 const { Order } = require('../../models/Order');
 const { User } = require('../../models/User');
 const { Offer } = require('../../models/Offer');
+const { Batch } = require('../../models/Batch');
 const { IdempotencyKey } = require('../../models/IdempotencyKey');
 const { OutboxEvent } = require('../../models/OutboxEvent');
 const { AppError } = require('../../middleware/errorHandler');
@@ -400,24 +401,77 @@ async function updateOrderStatus(orderId, nextStatus, reason, user) {
       statusOutboxEvent = statusEv;
 
       if (nextStatus === 'CANCELLED') {
-        const cancelledOffer = await Offer.findOneAndUpdate(
-          { orderId, status: 'PENDING' },
-          { $set: { status: 'CANCELLED' } },
-          { returnDocument: 'after', session }
-        );
-        if (cancelledOffer) {
-          const decReserved = await User.updateOne(
-            { id: cancelledOffer.riderId, reservedOrderCount: { $gt: 0 } },
-            { $inc: { reservedOrderCount: -1 } },
+        const pendingOffer = await Offer.findOne({ orderId, status: 'PENDING' }).session(session);
+        if (pendingOffer && pendingOffer.batchId) {
+          const cancelledBatch = await Batch.findOneAndUpdate(
+            { batchId: pendingOffer.batchId, status: 'PENDING' },
+            { $set: { status: 'CANCELLED' } },
+            { returnDocument: 'after', session }
+          );
+          if (cancelledBatch) {
+            const offerRes = await Offer.updateMany(
+              { batchId: cancelledBatch.batchId, status: 'PENDING' },
+              { $set: { status: 'CANCELLED' } },
+              { session }
+            );
+            const releaseCount = offerRes.modifiedCount;
+            if (releaseCount > 0) {
+              const decReserved = await User.updateOne(
+                { id: cancelledBatch.riderId, reservedOrderCount: { $gte: releaseCount } },
+                { $inc: { reservedOrderCount: -releaseCount } },
+                { session }
+              );
+              if (decReserved.matchedCount !== 1 || decReserved.modifiedCount !== 1) {
+                throw new AppError(
+                  `Capacity invariant violated: unable to release batch reservedOrderCount for rider ${cancelledBatch.riderId}`,
+                  409,
+                  'CAPACITY_INVARIANT_VIOLATION'
+                );
+              }
+            }
+          }
+        } else {
+          const cancelledOffer = await Offer.findOneAndUpdate(
+            { orderId, status: 'PENDING' },
+            { $set: { status: 'CANCELLED' } },
+            { returnDocument: 'after', session }
+          );
+          if (cancelledOffer) {
+            const decReserved = await User.updateOne(
+              { id: cancelledOffer.riderId, reservedOrderCount: { $gt: 0 } },
+              { $inc: { reservedOrderCount: -1 } },
+              { session }
+            );
+            if (decReserved.matchedCount !== 1 || decReserved.modifiedCount !== 1) {
+              throw new AppError(
+                `Capacity invariant violated: unable to release reservedOrderCount for rider ${cancelledOffer.riderId}`,
+                409,
+                'CAPACITY_INVARIANT_VIOLATION'
+              );
+            }
+          }
+        }
+      }
+
+      if (updatedOrder.batchId && ['PICKED_UP', 'DELIVERED', 'CANCELLED'].includes(nextStatus)) {
+        const batch = await Batch.findOne({ batchId: updatedOrder.batchId }).session(session);
+        if (batch && batch.status === 'ACCEPTED') {
+          const updatedStops = batch.stops.map((s) =>
+            s.orderId === updatedOrder.id ? { ...s.toObject(), status: nextStatus } : s.toObject()
+          );
+          const allTerminal = updatedStops.every(
+            (s) => s.status === 'DELIVERED' || s.status === 'CANCELLED'
+          );
+          await Batch.updateOne(
+            { batchId: batch.batchId },
+            {
+              $set: {
+                stops: updatedStops,
+                ...(allTerminal ? { status: 'COMPLETED' } : {}),
+              },
+            },
             { session }
           );
-          if (decReserved.matchedCount !== 1 || decReserved.modifiedCount !== 1) {
-            throw new AppError(
-              `Capacity invariant violated: unable to release reservedOrderCount for rider ${cancelledOffer.riderId}`,
-              409,
-              'CAPACITY_INVARIANT_VIOLATION'
-            );
-          }
         }
       }
 

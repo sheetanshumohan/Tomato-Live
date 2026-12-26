@@ -35,6 +35,11 @@ const offerSchema = new mongoose.Schema(
       required: true,
       min: 1,
     },
+    batchId: {
+      type: String,
+      default: null,
+      index: true,
+    },
     dispatchRound: {
       type: Number,
       default: 0,
