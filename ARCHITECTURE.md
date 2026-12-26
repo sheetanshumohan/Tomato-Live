@@ -60,8 +60,8 @@ flowchart TB
   end
 
   subgraph Data_Stores["Persistent & In-Memory Stores"]
-    MDB[("MongoDB Replica Set\nOrders, Offers, Users,\nOutboxEvent, IdempotencyKey, WebhookEvent")]
-    RDS[("Redis / Key Value\nriders:geo, rider:heartbeat:*,\nsse:ticket:*, Pub/Sub, BullMQ")]
+    MDB[("MongoDB Replica Set\nOrders, Offers, Batches, Users,\nOutboxEvent, IdempotencyKey, WebhookEvent")]
+    RDS[("Redis / Key Value\nriders:geo, rider:heartbeat:*,\nratelimit:*, sse:ticket:*, Pub/Sub, BullMQ")]
   end
 
   LLM["OpenAI-Compatible LLM API\n(AI_BASE_URL)"]
@@ -92,18 +92,21 @@ flowchart TB
 | 2 | **Auth & RBAC** | [src/modules/auth/](src/modules/auth/), [src/middleware/auth.js](src/middleware/auth.js), [src/utils/](src/utils/) | `bcrypt` password hashing, JWT signing/verification, `authenticate` & `authorize(...roles)` middleware; public `/api/auth/register` restricted to `customer`. |
 | 3 | **Order Service** | [src/modules/orders/](src/modules/orders/) | Transactional `Idempotency-Key` fencing with lease tokens, item-total validation, RBAC order reads, legal state transitions (`orderStateMachine.js`), transactional `ORDER_READY` & `ORDER_STATUS_UPDATED` outbox writes, capacity release on `DELIVERED`/`CANCELLED`. |
 | 4 | **Rider Location Service** | [src/modules/riders/riders.service.js](src/modules/riders/riders.service.js) | Validates GPS updates, executes atomic Redis pipeline (`GEOADD` + `SET EX 60`), filters nearby riders by live heartbeat keys, lists `PENDING` offers, delegates offer acceptance. |
-| 5 | **Dispatch Service** | [src/modules/dispatch/dispatch.service.js](src/modules/dispatch/dispatch.service.js) | Round-based rider rotation, least-recently-offered + distance sorting, atomic capacity reservation, 30s `Offer` creation, expiry-vs-accept atomic resolution, bounded exponential backoff, generation/round/retry fencing, structured JSON logging. |
-| 6 | **BullMQ Workers & Queue** | [src/modules/dispatch/dispatch.queue.js](src/modules/dispatch/dispatch.queue.js), [dispatch.worker.js](src/modules/dispatch/dispatch.worker.js), [src/worker.js](src/worker.js) | Queue `order-dispatch` (`attempts: 5`, exponential backoff `500ms`, `removeOnComplete: 500`, `removeOnFail: 500`); Worker (`concurrency: 5`, `lockDuration: 15000ms`, `stalledInterval: 10000ms`) processes `dispatch-order` and `expire-offer`. |
-| 7 | **MongoDB Connection** | [src/config/db.js](src/config/db.js) | Mongoose connection pool (`maxPoolSize: 20`, `serverSelectionTimeoutMS: 5000`) supporting multi-document replica-set transactions. |
-| 8 | **Redis Connection** | [src/config/redis.js](src/config/redis.js) | `ioredis` client factory (`maxRetriesPerRequest: null` for BullMQ, `enableReadyCheck: true`, reconnect backoff). |
-| 9 | **Payment Webhook** | [src/modules/payments/](src/modules/payments/) | `webhookSignature.service.js` (`timingSafeEqual` HMAC-SHA256 + timestamp skew check), integer paise comparison, transactional `WebhookEvent` + `Order.paymentStatus = 'SUCCEEDED'`. |
-| 10 | **Tracking Service** | [src/modules/tracking/tracking.service.js](src/modules/tracking/tracking.service.js) | Redis Pub/Sub fan-out (`tracking:order:<orderId>`), initial snapshot builder, single-use `GETDEL` SSE tickets (`sse:ticket:<ticket>`). |
-| 11 | **SSE Endpoint** | [src/modules/tracking/tracking.controller.js](src/modules/tracking/tracking.controller.js) | `GET /api/orders/:id/track` (`text/event-stream`), subscribes before snapshot, buffers mid-init events, flushes in order, sends 15s heartbeat comments, cleans up on close. |
-| 12 | **Socket.IO Gateway** | [src/modules/tracking/socket.js](src/modules/tracking/socket.js) | JWT handshake auth, `order:<orderId>` room snapshot + buffered handoff, `rider:<riderId>` `offers:sync` with bounded retries (`offers:sync:error` on failure) and live `offer:created` forwarding. |
-| 13 | **ETA Service** | [src/modules/tracking/eta.service.js](src/modules/tracking/eta.service.js) | Haversine straight-line distance + `AVERAGE_RIDER_SPEED_KMH` (`25 km/h`), targets restaurant pickup when `READY` and customer `deliveryLocation` when `PICKED_UP`. |
-| 14 | **AI Support** | [src/modules/support/](src/modules/support/) | OpenAI-compatible adapter (`aiProvider.service.js`), Zod-validated tools (`supportTools.service.js`), mandatory server-side fact retrieval & allowlisted factual templates (`support.service.js`). |
-| 15 | **Outbox & Reconciler** | [src/modules/dispatch/outboxProcessor.js](src/modules/dispatch/outboxProcessor.js) | 500ms poller: `processOutboxOnce()`, `processTrackingOutboxOnce()`, `recoverDispatchState()`, `reconcileOrphanReadyOrders()`, plus `DISPATCH_UNASSIGNED_ALERT` warnings. |
-| 16 | **Eval Seeding** | [src/modules/eval/](src/modules/eval/) | Flag-gated (`ENABLE_EVAL_ACTORS=true`) `POST /api/eval/actors` creating temporary customers, restaurants, and riders with JWTs. |
+| 5 | **Dispatch Service** | [src/modules/dispatch/dispatch.service.js](src/modules/dispatch/dispatch.service.js) | Round-based rider rotation, nearest-rider-first sorting (with `lastOfferedAt` and `riderId` tie-breakers), surge-aware radius & batching integration, atomic capacity reservation, 30s `Offer` creation, expiry-vs-accept atomic resolution, bounded exponential backoff, generation/round/retry fencing, structured JSON logging. |
+| 6 | **Surge Dispatch Service** | [src/modules/dispatch/surge.service.js](src/modules/dispatch/surge.service.js) | Estimates local `READY` unassigned demand vs. online eligible rider supply, classifies `NORMAL` / `ELEVATED` / `HIGH` surge, expands search radius up to `DISPATCH_MAX_SEARCH_RADIUS_KM` (`15 km`), and falls back safely to `NORMAL` base radius on estimation failure. |
+| 7 | **Batch Dispatch Service & Model** | [src/modules/dispatch/batch.service.js](src/modules/dispatch/batch.service.js), [src/models/Batch.js](src/models/Batch.js) | Pairs up to 2 paid `READY` unassigned same-restaurant orders within `DISPATCH_BATCH_MAX_STOP_GAP_KM` (`3 km`) and `DISPATCH_BATCH_MAX_DETOUR_KM` (`3 km`) via Haversine compatibility, reserves 2 rider slots atomically, handles atomic batch accept/expire, and supports independent delivery/cancellation lifecycles and multi-stop ETA. |
+| 8 | **Rate Limiter** | [src/middleware/rateLimiter.js](src/middleware/rateLimiter.js) | Uses shared `ioredis` client with atomic Lua `INCR` + `PEXPIRE` fixed-window counters (`RATE_LIMIT_WINDOW_MS=60000ms`): IP-based quotas for `auth:login` (`20`) and `auth:register` (`20`); authenticated `user:<id>` quotas for `orders:create` (`20`), `support:ask` (`10`), and `riders:location` (`20`). Returns `429 RATE_LIMIT_EXCEEDED` and fails closed (`503 RATE_LIMIT_UNAVAILABLE`) on Redis failure; excludes SSE, track-ticket, Socket.IO, payment webhook, `/health`, `/docs`, and `/api/eval/actors`. |
+| 9 | **BullMQ Workers & Queue** | [src/modules/dispatch/dispatch.queue.js](src/modules/dispatch/dispatch.queue.js), [dispatch.worker.js](src/modules/dispatch/dispatch.worker.js), [src/worker.js](src/worker.js) | Queue `order-dispatch` (`attempts: 5`, exponential backoff `500ms`, `removeOnComplete: 500`, `removeOnFail: 500`); Worker (`concurrency: 5`, `lockDuration: 15000ms`, `stalledInterval: 10000ms`) processes `dispatch-order` and `expire-offer`. |
+| 10 | **MongoDB Connection** | [src/config/db.js](src/config/db.js) | Mongoose connection pool (`maxPoolSize: 20`, `serverSelectionTimeoutMS: 5000`) supporting multi-document replica-set transactions. |
+| 11 | **Redis Connection** | [src/config/redis.js](src/config/redis.js) | `ioredis` client factory (`maxRetriesPerRequest: null` for BullMQ, `enableReadyCheck: true`, reconnect backoff). |
+| 12 | **Payment Webhook** | [src/modules/payments/](src/modules/payments/) | `webhookSignature.service.js` (`timingSafeEqual` HMAC-SHA256 + timestamp skew check), INR rupee input converted to integer paise for exact comparison, transactional `WebhookEvent` + `Order.paymentStatus = 'SUCCEEDED'`. |
+| 13 | **Tracking Service** | [src/modules/tracking/tracking.service.js](src/modules/tracking/tracking.service.js) | Redis Pub/Sub fan-out (`tracking:order:<orderId>`), initial snapshot builder, single-use `GETDEL` SSE tickets (`sse:ticket:<ticket>`). |
+| 14 | **SSE Endpoint** | [src/modules/tracking/tracking.controller.js](src/modules/tracking/tracking.controller.js) | `GET /api/orders/:id/track` (`text/event-stream`), subscribes before snapshot, buffers mid-init events, flushes in order, sends 15s heartbeat comments, cleans up on close. |
+| 15 | **Socket.IO Gateway** | [src/modules/tracking/socket.js](src/modules/tracking/socket.js) | JWT handshake auth, `order:<orderId>` room snapshot + buffered handoff, `rider:<riderId>` `offers:sync` with bounded retries (`offers:sync:error` on failure) and live `offer:created` forwarding. |
+| 16 | **ETA Service** | [src/modules/tracking/eta.service.js](src/modules/tracking/eta.service.js) | Haversine straight-line distance + `AVERAGE_RIDER_SPEED_KMH` (`25 km/h`), targets restaurant pickup when `READY`, customer `deliveryLocation` when `PICKED_UP`, and includes Stop 1 detour for batched Stop 2 orders until Stop 1 completes. |
+| 17 | **AI Support** | [src/modules/support/](src/modules/support/) | OpenAI-compatible adapter (`aiProvider.service.js`), Zod-validated tools (`supportTools.service.js`), mandatory server-side fact retrieval & allowlisted factual templates (`support.service.js`). |
+| 18 | **Outbox & Reconciler** | [src/modules/dispatch/outboxProcessor.js](src/modules/dispatch/outboxProcessor.js) | 500ms poller: `processOutboxOnce()`, `processTrackingOutboxOnce()`, `recoverDispatchState()`, `reconcileOrphanReadyOrders()`, plus `DISPATCH_UNASSIGNED_ALERT` warnings. |
+| 19 | **Eval Seeding** | [src/modules/eval/](src/modules/eval/) | Flag-gated (`ENABLE_EVAL_ACTORS=true`) `POST /api/eval/actors` creating temporary customers, restaurants, and riders with JWTs. |
 
 ---
 
@@ -117,7 +120,10 @@ erDiagram
   USER ||--o{ ORDER : "fulfills (restaurantId)"
   USER ||--o{ ORDER : "delivers (assignedRiderId)"
   USER ||--o{ OFFER : "receives (riderId)"
+  USER ||--o{ BATCH : "receives (riderId)"
   ORDER ||--o{ OFFER : "dispatches (orderId)"
+  BATCH ||--|{ ORDER : "groups_2 (batchId / orderIds)"
+  BATCH ||--|{ OFFER : "tracks_2 (batchId / offerIds)"
   ORDER ||--o{ WEBHOOK_EVENT : "paid_by (orderId)"
   ORDER ||--o{ OUTBOX_EVENT : "emits (aggregateId)"
   USER ||--o{ IDEMPOTENCY_KEY : "scopes (actorId)"
@@ -138,6 +144,8 @@ erDiagram
     string customerId FK
     string restaurantId FK
     string assignedRiderId FK "nullable"
+    string batchId FK "nullable"
+    number batchStopSequence "1|2|null"
     number total "min 0"
     string status "PLACED..DELIVERED|CANCELLED"
     string paymentStatus "PENDING|SUCCEEDED|FAILED|REFUNDED"
@@ -153,6 +161,7 @@ erDiagram
     string offerId PK "UUID, unique"
     string orderId FK
     string riderId FK
+    string batchId FK "nullable"
     string status "PENDING|ACCEPTED|EXPIRED|CANCELLED"
     number attemptNumber "min 1"
     number dispatchRound "default 0"
@@ -161,6 +170,23 @@ erDiagram
     date notificationSentAt "nullable"
     number nextDispatchGeneration "default 0"
   }
+
+  BATCH {
+    string batchId PK "UUID, unique"
+    string restaurantId FK
+    array orderIds "exactly 2 order IDs"
+    array offerIds "exactly 2 offer IDs"
+    string primaryOfferId FK
+    string riderId FK
+    string assignedRiderId FK "nullable"
+    string status "PENDING|ACCEPTED|EXPIRED|CANCELLED|COMPLETED"
+    date expiresAt
+    array stops "orderId, sequence 1|2, location, distanceFromPrevKm, status"
+    number totalRouteDistanceKm "min 0"
+    number detourKm "min 0"
+    date expiryJobScheduledAt "nullable"
+    number expiryJobGeneration "default 0"
+  }
 ```
 
 ### Verified Schemas & Indexes
@@ -168,20 +194,25 @@ erDiagram
 1. **`User` ([User.js](src/models/User.js)):**
    - Fields: `id` (UUID, unique), `name`, `email` (unique, lowercase), `passwordHash` (`select: false`), `role` (`customer|restaurant|rider|admin`, indexed), `riderCapacity` (default `2`), `activeOrderCount` (default `0`), `reservedOrderCount` (default `0`), `isAvailable` (default `true`, indexed), `location` (`{ lat, lng }`), `isEvalActor` (default `false`), `createdAt`, `updatedAt`.
 2. **`Order` ([Order.js](src/models/Order.js)):**
-   - Fields: `id` (UUID, unique), `customerId` (indexed), `restaurantId` (indexed), `assignedRiderId` (default `null`, indexed), `items` (`[{ name, quantity, price }]`), `total`, `deliveryLocation` (`{ lat, lng }`), `status` (indexed), `paymentStatus` (default `'PENDING'`), `cancellationReason`, `cancelledBy`, `capacityReleased` (default `false`), `dispatchGeneration` (`0`), `dispatchRound` (`0`), `dispatchRetryCount` (`0`), `nextDispatchRetryAt` (`null`), `version` (`0`), `createdAt`, `updatedAt`.
+   - Fields: `id` (UUID, unique), `customerId` (indexed), `restaurantId` (indexed), `assignedRiderId` (default `null`, indexed), `batchId` (default `null`, indexed), `batchStopSequence` (default `null`), `items` (`[{ name, quantity, price }]`), `total`, `deliveryLocation` (`{ lat, lng }`), `status` (indexed), `paymentStatus` (default `'PENDING'`), `cancellationReason`, `cancelledBy`, `capacityReleased` (default `false`), `dispatchGeneration` (`0`), `dispatchRound` (`0`), `dispatchRetryCount` (`0`), `nextDispatchRetryAt` (`null`), `version` (`0`), `createdAt`, `updatedAt`.
    - Compound indexes: `{ customerId: 1, createdAt: -1 }`, `{ restaurantId: 1, status: 1 }`.
 3. **`Offer` ([Offer.js](src/models/Offer.js)):**
-   - Fields: `offerId` (UUID, unique), `orderId`, `riderId` (indexed), `status` (`PENDING|ACCEPTED|EXPIRED|CANCELLED`, indexed), `expiresAt`, `attemptNumber`, `dispatchRound` (`0`), `expiryJobScheduledAt`, `expiryJobGeneration` (`0`), `notificationSentAt`, `nextDispatchScheduledAt`, `nextDispatchGeneration` (`0`), `createdAt`, `updatedAt`.
+   - Fields: `offerId` (UUID, unique), `orderId`, `riderId` (indexed), `batchId` (default `null`, indexed), `status` (`PENDING|ACCEPTED|EXPIRED|CANCELLED`, indexed), `expiresAt`, `attemptNumber`, `dispatchRound` (`0`), `expiryJobScheduledAt`, `expiryJobGeneration` (`0`), `notificationSentAt`, `nextDispatchScheduledAt`, `nextDispatchGeneration` (`0`), `createdAt`, `updatedAt`.
    - Indexes:
      - `uniq_pending_offer_per_order`: `{ orderId: 1 }` with `unique: true, partialFilterExpression: { status: 'PENDING' }`
      - `{ orderId: 1, riderId: 1 }`
      - `{ riderId: 1, status: 1, expiresAt: 1 }`
-4. **`IdempotencyKey` ([IdempotencyKey.js](src/models/IdempotencyKey.js)):**
+4. **`Batch` ([Batch.js](src/models/Batch.js)):**
+   - Fields: `batchId` (UUID, unique), `restaurantId` (indexed), `orderIds` (length-2 array), `offerIds` (length-2 array), `primaryOfferId` (indexed), `riderId` (indexed), `assignedRiderId` (default `null`), `status` (`PENDING|ACCEPTED|EXPIRED|CANCELLED|COMPLETED`, indexed), `expiresAt`, `stops` (`[{ orderId, sequence: 1|2, location: { lat, lng }, distanceFromPrevKm, status: PENDING|PICKED_UP|DELIVERED|CANCELLED }]`), `totalRouteDistanceKm`, `detourKm`, `expiryJobScheduledAt` (default `null`), `expiryJobGeneration` (`0`), `createdAt`, `updatedAt`.
+   - Indexes:
+     - `uniq_active_batch_per_order`: `{ orderIds: 1 }` with `unique: true, partialFilterExpression: { status: { $in: ['PENDING', 'ACCEPTED'] } }`
+     - `{ riderId: 1, status: 1, expiresAt: 1 }`
+5. **`IdempotencyKey` ([IdempotencyKey.js](src/models/IdempotencyKey.js)):**
    - Fields: `key`, `method`, `path`, `actorId`, `requestHash`, `status` (`PROCESSING|COMPLETED|FAILED`), `processingToken`, `responseStatus`, `responseBody`, `processingExpiresAt` (default +15s lease), `expiresAt` (default +24h TTL).
    - Indexes: `{ key: 1, method: 1, path: 1, actorId: 1 }` (unique), `{ expiresAt: 1 }` (`expireAfterSeconds: 0` TTL).
-5. **`WebhookEvent` ([WebhookEvent.js](src/models/WebhookEvent.js)):**
+6. **`WebhookEvent` ([WebhookEvent.js](src/models/WebhookEvent.js)):**
    - Fields: `eventId` (unique), `eventType`, `orderId` (indexed), `payloadHash`, `status` (`PROCESSED`), `processedAt`, `createdAt`, `updatedAt`.
-6. **`OutboxEvent` ([OutboxEvent.js](src/models/OutboxEvent.js)):**
+7. **`OutboxEvent` ([OutboxEvent.js](src/models/OutboxEvent.js)):**
    - Fields: `id` (UUID, unique), `eventType`, `aggregateType`, `aggregateId`, `dedupeKey` (default `'default'`), `payload`, `status` (`PENDING|PROCESSING|PROCESSED|FAILED`, indexed), `attempts`, `leaseExpiresAt`, `lockedBy`, `processedAt`, `createdAt`, `updatedAt`.
    - Indexes: `{ eventType: 1, aggregateId: 1, dedupeKey: 1 }` (unique), `{ status: 1, leaseExpiresAt: 1, createdAt: 1 }`.
 
@@ -233,8 +264,8 @@ sequenceDiagram
   API->>DB: Tx: verify token, compute total from items, insert Order (PLACED, PENDING), mark key COMPLETED
   API-->>C: 201 { id, status: "PLACED", total }
 
-  Pay->>API: POST /api/payments/webhook (X-Signature: t=...,v1=...)
-  API->>API: Verify HMAC-SHA256 on rawBody + timestamp tolerance + paise precision
+  Pay->>API: POST /api/payments/webhook (X-Signature: t=...,v1=..., amount in INR rupees)
+  API->>API: Verify HMAC-SHA256 on rawBody + timestamp tolerance + convert rupees to exact integer paise
   API->>DB: Tx: insert WebhookEvent (eventId, payloadHash) + set Order.paymentStatus = SUCCEEDED
   API-->>Pay: 200 { received: true }
 
@@ -284,22 +315,32 @@ sequenceDiagram
 
 ## H. Dispatch Algorithm
 
-Implemented in [dispatch.service.js](src/modules/dispatch/dispatch.service.js) and [outboxProcessor.js](src/modules/dispatch/outboxProcessor.js):
+Implemented in [dispatch.service.js](src/modules/dispatch/dispatch.service.js), [surge.service.js](src/modules/dispatch/surge.service.js), [batch.service.js](src/modules/dispatch/batch.service.js), and [outboxProcessor.js](src/modules/dispatch/outboxProcessor.js):
 
 1. **Trigger & Outbox:** `ORDER_READY` outbox event is claimed by `processOutboxOnce()` and enqueued as `dispatch-order` (`jobId: dispatch-${orderId}`) with `expectedDispatchRound`, `expectedDispatchGeneration`, and `expectedRetryCount`.
 2. **Pre-Checks & Fencing:** `dispatchOrder()` loads `Order`, checks `status === 'READY' && assignedRiderId === null`, validates `expectedDispatchRound`, `expectedDispatchGeneration`, `expectedRetryCount`, and rejects if `nextDispatchRetryAt > now` (`RETRY_COOLDOWN_ACTIVE`) or if a `PENDING` `Offer` already exists.
-3. **Discovery & Eligibility:** Validates `restaurant.location`, calls `findNearbyOnlineRiders()` (Redis GEO + 60s heartbeat), queries MongoDB `User` (`role: 'rider'`, `isAvailable: true`, `activeOrderCount + reservedOrderCount < riderCapacity`), and loads all `Offer`s for `orderId`.
-4. **Round Filtering & Fairness Sort:** Excludes riders already attempted in `currentRound` (`dispatchRound === currentRound`), then sorts remaining candidates by `(lastOfferedAtByRider || 0)` ascending (least recently offered / never offered first), breaking ties by `distanceKm` ascending.
-5. **Transactional Reservation & Offer Creation:** Loops over sorted candidates; inside `session.withTransaction`:
-   - Locks `Order` with `orderLockFilter` (`status: 'READY'`, `assignedRiderId: null`, `dispatchRound`, `expectedDispatchGeneration`, `expectedRetryCount` — with `$or` legacy `$exists: false` support when `0`).
-   - Atomically reserves rider slot (`activeOrderCount + reservedOrderCount < riderCapacity` → `$inc: { reservedOrderCount: 1 }`).
-   - Creates `PENDING` `Offer` (`expiresAt = now + 30s`, `attemptNumber = priorCount + 1`, `dispatchRound = currentRound`).
-   - Resets `dispatchRetryCount = 0` and `nextDispatchRetryAt = null` **only after** reservation and offer creation succeed.
-6. **Notification & Expiry Scheduling:** Calls `publishOfferNotification()` (best-effort Redis Pub/Sub; `PENDING` Offer remains authoritative) and `scheduleOfferExpiryJob()` (`expire-${offerId}` delayed 30s via `ensureBullMQJobScheduled()`).
-7. **Exhaustion, Round Advancement & Bounded Retry:** If no offer is created:
+3. **Surge-Aware Radius Estimation (`surge.service.js`):**
+   - Evaluates local `READY` unassigned order demand across restaurants within `DISPATCH_SEARCH_RADIUS_KM` (`10 km` base radius) and eligible online rider supply (fresh 60s heartbeat + `isAvailable: true` + `activeOrderCount + reservedOrderCount < riderCapacity`).
+   - Computes `surgeRatio = localDemandCount / max(localSupplyCount, 1)`: `NORMAL` (`< 1.5`), `ELEVATED` (`>= 1.5`, `1.25x` → `12.5 km`), and `HIGH` (`>= 2.5`, `1.5x` → `15 km`).
+   - Zero base-radius riders with positive demand (`localDemandCount > 0 && localSupplyCount === 0`) triggers `HIGH` surge; zero demand with zero supply remains `NORMAL`.
+   - Enforces `effectiveRadiusKm = min(DISPATCH_MAX_SEARCH_RADIUS_KM, baseRadiusKm * multiplier)` (`15 km` max). If estimation fails, safely falls back to `NORMAL` / base radius (`fallbackUsed: true`).
+   - **Dispatch-Only Policy:** Surge affects dispatch search radius only, never customer pricing or order totals.
+4. **Discovery, Round Filtering & Nearest-Rider-First Ranking:** Calls `findNearbyOnlineRiders()` (Redis GEO + 60s heartbeat within `effectiveRadiusKm`), queries MongoDB `User` for available capacity, excludes riders already attempted in `currentRound` (`dispatchRound === currentRound`), and sorts candidates by:
+   1. **Nearest eligible rider by distance** (`distanceKm` ascending, `1e-6` epsilon).
+   2. **Least recently offered** (`lastOfferedAt` ascending) as a secondary fairness tie-breaker.
+   3. **Rider ID lexicographically** (`a.localeCompare(b)`) as a deterministic tie-breaker.
+5. **Two-Order Batching or Single-Order Transactional Reservation:**
+   - If `DISPATCH_BATCHING_ENABLED=true`, `findBatchPartner()` checks for a second paid, `READY`, unassigned order from the **same restaurant** with `stopGapKm <= DISPATCH_BATCH_MAX_STOP_GAP_KM` (`3 km`) and `detourKm <= DISPATCH_BATCH_MAX_DETOUR_KM` (`3 km`) and no active `PENDING` offer. If a candidate rider has `riderCapacity - activeOrderCount - reservedOrderCount >= 2`, `createBatchOffer()` atomically reserves `2` slots and creates a `Batch` + two `PENDING` `Offer`s in one MongoDB transaction.
+   - Otherwise, single-order dispatch loops over sorted candidates; inside `session.withTransaction`:
+     - Locks `Order` with `orderLockFilter` (`status: 'READY'`, `assignedRiderId: null`, `dispatchRound`, `expectedDispatchGeneration`, `expectedRetryCount` — with `$or` legacy `$exists: false` support when `0`).
+     - Atomically reserves rider slot (`activeOrderCount + reservedOrderCount < riderCapacity` → `$inc: { reservedOrderCount: 1 }`).
+     - Creates `PENDING` `Offer` (`expiresAt = now + 30s`, `attemptNumber = priorCount + 1`, `dispatchRound = currentRound`).
+     - Resets `dispatchRetryCount = 0` and `nextDispatchRetryAt = null` **only after** reservation and offer creation succeed.
+6. **Notification & Expiry Scheduling:** Calls `publishOfferNotification()` (best-effort Redis Pub/Sub including additive batch fields; `PENDING` Offer remains authoritative) and `scheduleOfferExpiryJob()` (`expire-${offerId}` delayed 30s via `ensureBullMQJobScheduled()`).
+7. **Exhaustion, Round Advancement & Bounded Retry:** If no riders exist within `DISPATCH_MAX_SEARCH_RADIUS_KM` or no offer is created:
    - Distinguishes `NO_ONLINE_RIDERS`, `NO_CAPACITY`, `ROUND_EXHAUSTED` (when `eligibleUsers > 0` and all were attempted in `currentRound` and no `PENDING` offer exists), or `NO_ELIGIBLE_RIDERS`.
    - Atomically claims `dispatchRetryCount + 1` and `nextDispatchRetryAt = now + min(3s * 2^retryCount, 30s)` (and increments `dispatchRound` **only** on `ROUND_EXHAUSTED`).
-   - Schedules `dispatch-retry-${orderId}-round-${targetRound}-gen-${gen}-r-${retryStep}` via `ensureBullMQJobScheduled()`.
+   - Schedules `dispatch-retry-${orderId}-round-${targetRound}-gen-${gen}-r-${retryStep}` via `ensureBullMQJobScheduled()` so READY orders are recovered and retried without dropping.
 
 ```text
 function dispatchOrder(orderId, opts):
@@ -307,11 +348,16 @@ function dispatchOrder(orderId, opts):
   assert READY & unassigned & fences(round, gen, retryCount) & cooldown(nextDispatchRetryAt <= now)
   assert no PENDING offer & valid restaurant.location
 
-  nearbyOnline = findNearbyOnlineRiders(restaurant.location, radiusKm) // GEO + heartbeat
+  surge = evaluateLocalSurge(restaurant, baseRadiusKm=10, maxRadiusKm=15) // NORMAL|ELEVATED|HIGH, fallback NORMAL on error
+  nearbyOnline = findNearbyOnlineRiders(restaurant.location, surge.effectiveRadiusKm) // GEO + 60s heartbeat
   eligible = queryMongoRiders(nearbyOnline, isAvailable=true, active+reserved < capacity)
   candidates = eligible
     .exclude(attemptedInRound(orderId, order.dispatchRound))
-    .sortBy(lastOfferedAt ASC, distanceKm ASC)
+    .sortBy(distanceKm ASC, lastOfferedAt ASC, riderId ASC)
+
+  if DISPATCH_BATCHING_ENABLED and candidates has rider with availableCapacity >= 2:
+    partner = findBatchPartner(order, sameRestaurant=true, stopGap<=3km, detour<=3km)
+    if partner: try createBatchOffer(order, partner, rider) -> commit 2-slot tx & return
 
   for riderId in candidates:
     tx:
@@ -346,6 +392,11 @@ All correctness invariants live in **MongoDB** (transactions, conditional atomic
 | **Accept vs. Expiry race** | `acceptOffer()` requires `{ status: 'PENDING', expiresAt: { $gt: now } }`; `expireOffer()` requires `{ status: 'PENDING', expiresAt: { $lte: now } }`. Exactly one wins. |
 | **Stale worker generation/round fencing** | `dispatchOrder()` checks `dispatchRound`, `dispatchGeneration`, and `dispatchRetryCount` inside the transaction (`$and` + legacy `$exists: false` for `0`). |
 | **Double capacity release impossible** | `Order.findOneAndUpdate(..., { capacityReleased: false })` sets `capacityReleased: true` in the same tx as `$inc: { activeOrderCount: -1 }`, verifying `matchedCount === 1 && modifiedCount === 1`. |
+| **Order in at most 1 active batch** | `Batch` partial unique index `uniq_active_batch_per_order` on `{ orderIds: 1 }` (`status: { $in: ['PENDING', 'ACCEPTED'] }`). |
+| **Batch eligibility & 2-slot reservation** | `createBatchOffer()` verifies both orders are paid `READY`, unassigned, and from the same restaurant inside the transaction, and atomically reserves `2` slots (`activeOrderCount + reservedOrderCount <= riderCapacity - 2`). |
+| **All-or-nothing batch acceptance** | `acceptBatchOffer()` atomically transitions `Batch` (`PENDING -> ACCEPTED`), both `Offer`s (`PENDING -> ACCEPTED`), both `Order`s (`assignedRiderId`, `batchId`, `batchStopSequence`), and rider `reservedOrderCount -2` / `activeOrderCount +2` in one MongoDB transaction. |
+| **Atomic batch expiry & stale job safety** | `expireBatchOffer()` requires `{ status: 'PENDING', expiresAt: { $lte: now }, expiryJobGeneration }`, transitions `Batch` and pending `Offer`s to `EXPIRED`, and releases both reservations (`-releaseCount`) exactly once; accepted batches cannot be expired by stale delayed jobs. |
+| **Independent delivery & cancellation lifecycle** | Each order in a batch transitions `PICKED_UP -> DELIVERED` or `CANCELLED` independently (`orders.service.js`); delivering one order never completes the partner order (`Batch.status` becomes `COMPLETED` only when all stops are `DELIVERED` or `CANCELLED`). Cancelling a `PENDING` batch cancels both offers and releases `reservedOrderCount`; cancelling an `ACCEPTED` order marks only its stop `CANCELLED` while preserving the partner order's valid lifecycle. |
 
 ```mermaid
 sequenceDiagram
@@ -374,6 +425,7 @@ sequenceDiagram
 - **30-Second Offer Window:** `OFFER_EXPIRY_MS` defaults to `30000ms`. `scheduleOfferExpiryJob()` schedules BullMQ job `expire-${offerId}` (`expire-offer`) via `ensureBullMQJobScheduled()`.
 - **Early Expiry / Stale Completed Jobs:** If `expire-offer` runs slightly before `expiresAt`, `expireOffer()` returns `{ expired: false }` and BullMQ marks the job `completed`. `recoverDispatchState()` uses `verifyCompleted()` to confirm whether `Offer.status !== 'PENDING'`; if still `PENDING`, it retires the completed job and increments `Offer.expiryJobGeneration` to schedule a replacement expiry job.
 - **Late Rider Acceptance:** After `expiresAt`, `acceptOffer()` fails `{ status: 'PENDING', expiresAt: { $gt: now } }` and returns `409 OFFER_EXPIRED` (or `409 OFFER_ALREADY_ACCEPTED` / `409 OFFER_CANCELLED`), never reviving an expired offer.
+- **Batch Expiration Workflow:** When `offer.batchId` is set, `expireOffer()` delegates to `expireBatchOffer()` inside the MongoDB transaction, matching `{ batchId, status: 'PENDING', expiresAt: { $lte: now } }` (and `expiryJobGeneration` when present), expiring both `Offer`s, releasing both reserved rider capacity slots (`-releaseCount`), and triggering next-dispatch recovery for the affected orders.
 - **Exponential Backoff:** `nextDelay = min(DISPATCH_RETRY_DELAY_MS * 2^min(retryCount, 6), DISPATCH_MAX_RETRY_DELAY_MS)` (`3s → 6s → 12s → 24s → 30s` cap), persisted via `Order.dispatchRetryCount` and `Order.nextDispatchRetryAt`.
 
 ---
@@ -414,7 +466,7 @@ Implemented in [payments.controller.js](src/modules/payments/payments.controller
 - **Mock Provider Integration:** Designed for evaluator/test webhook delivery (`payment.succeeded`), **not** a full commercial gateway or refund system.
 - **Raw Body Capture:** `app.js` captures `req.rawBody = buf` in `express.json({ verify })` specifically for `/api/payments/webhook`.
 - **Signature Verification:** Validates `X-Signature: t=<unix_seconds>,v1=<hex>` using `crypto.createHmac('sha256', PAYMENT_WEBHOOK_SECRET).update("${t}.${rawBody}")` and `crypto.timingSafeEqual()`, rejecting skewed timestamps beyond `PAYMENT_WEBHOOK_TOLERANCE_SECONDS` (`300s`).
-- **Paise Precision & Replay Protection:** Converts amounts to integer paise (`Math.round(amount * 100)`), rejecting `> 2` decimal places, `NaN`/`Infinity`, or negative/mismatched amounts (`400 PAYMENT_AMOUNT_MISMATCH`) *before* persisting `WebhookEvent`. Inside one MongoDB transaction, inserts `WebhookEvent` (`eventId` unique index + `payloadHash`) and updates `Order.paymentStatus` to `SUCCEEDED`. Reused `eventId` with a different payload returns conflict; identical duplicates return idempotently.
+- **INR Rupee Input & Integer Paise Comparison:** The webhook API accepts `data.amount` in **INR rupees** as a JSON number with at most two decimal places (e.g., for ₹250, the JSON payload sends `250`, not `25000`). Internally, both the incoming `data.amount` and `order.total` are converted to integer **paise** (`Math.round(val * 100)`) for exact integer comparison *before* persisting `WebhookEvent` (rejecting non-finite values, negative amounts, `> 2` decimal places, or mismatched totals with `400 PAYMENT_AMOUNT_MISMATCH`). Inside one MongoDB transaction, `WebhookEvent` (`eventId` unique index + `payloadHash`) is inserted and `Order.paymentStatus` is set to `SUCCEEDED`. Reused `eventId` with a different payload returns conflict; identical duplicates return idempotently.
 
 ---
 
@@ -422,7 +474,7 @@ Implemented in [payments.controller.js](src/modules/payments/payments.controller
 
 Implemented in [tracking.controller.js](src/modules/tracking/tracking.controller.js), [tracking.service.js](src/modules/tracking/tracking.service.js), and [socket.js](src/modules/tracking/socket.js):
 
-- **SSE (`GET /api/orders/:id/track`):** Authenticates via `Bearer` token or 60s single-use `POST /api/orders/:id/track-ticket` (`GETDEL` on `sse:ticket:<ticket>`, bound to `userId`, `role`, `orderId`). Subscribes to Redis `tracking:order:<orderId>` *before* fetching the snapshot, buffers incoming events during snapshot build, writes `event: snapshot`, flushes buffered events, and emits `: heartbeat` comments every `15s`.
+- **SSE (`GET /api/orders/:id/track`):** Authenticates via `Bearer` token or 60s single-use `POST /api/orders/:id/track-ticket` (`GETDEL` on `sse:ticket:<ticket>`, bound to `userId`, `role`, `orderId`). Subscribes to Redis `tracking:order:<orderId>` *before* fetching the snapshot, buffers incoming events during snapshot build, writes `event: snapshot`, flushes buffered events, and emits `: heartbeat` comments every `15s`. Each order in a two-order batch enforces separate customer/participant authorization and streams on its own `tracking:order:<orderId>` channel.
 - **Socket.IO:** JWT handshake auth; `order:subscribe` / `order:unsubscribe` emit `order:snapshot` first, flush buffered events, join `order:<orderId>`, and synchronously detach temporary listeners before `order:tracking` room delivery.
 - **Rider Offer Reconnect:** `initializeRiderSocket()` joins `rider:<riderId>`, subscribes to `rider:offers:<riderId>`, buffers live events, fetches `getOutstandingOffersForSync()` from MongoDB, emits `offers:sync`, deduplicates buffered events by `offer_id`, and emits `offer:created`. On MongoDB/Redis failure, retries up to `RIDER_SYNC_MAX_RETRIES` (`3`), emits `offers:sync:error`, and disconnects without ever emitting an empty `offers:sync`.
 
@@ -448,10 +500,11 @@ sequenceDiagram
 Implemented in [eta.service.js](src/modules/tracking/eta.service.js):
 
 - **Formula:** Great-circle Haversine distance (`EARTH_RADIUS_KM = 6371`) divided by `AVERAGE_RIDER_SPEED_KMH` (`25 km/h` default), returning `distanceKm`, `etaMinutes`, `etaSeconds`, `method: 'haversine_straight_line'`, and `calculatedAt`.
-- **Target Selection:**
+- **Target Selection & Batch Multi-Stop ETA:**
   - `READY` + assigned rider → distance to restaurant pickup `location`.
-  - `PICKED_UP` + assigned rider → distance to customer `deliveryLocation`.
-- **Unavailability & Limitations:** Missing target coordinates, missing rider heartbeat (`RIDER_LOCATION_STALE`), or `DELIVERED`/`CANCELLED` orders return `{ available: false, reason }` rather than fabricating an ETA. Straight-line Haversine distance does **not** account for road networks, turns, or live traffic.
+  - `PICKED_UP` + assigned rider → distance to customer `deliveryLocation` (`routeMode: 'direct'`).
+  - **Batched Stop 1 & Stop 2 Sequence (`eta.service.js`):** Batched orders are ordered into Stop 1 and Stop 2 (`batchStopSequence: 1 | 2`). While Stop 1 is active (not `DELIVERED` and not `CANCELLED`), Stop 2's `PICKED_UP` ETA sums `rider -> Stop 1` plus `Stop 1 -> Stop 2` (`routeMode: 'batched_multi_stop'`). Once Stop 1 is `DELIVERED` or `CANCELLED`, Stop 2's ETA recalculates directly from the rider's current location to Stop 2 (`routeMode: 'direct'`).
+- **Unavailability & Limitations:** Requires a fresh rider heartbeat (`rider:heartbeat:<riderId>`, 60s TTL); missing target coordinates, stale rider heartbeat (`RIDER_LOCATION_STALE`), or `DELIVERED`/`CANCELLED` orders return `{ available: false, reason }` rather than fabricating an ETA. Straight-line Haversine distance does **not** account for road networks, turns, or live traffic (no road-network routing).
 
 ---
 
@@ -476,12 +529,14 @@ Implemented in [support.service.js](src/modules/support/support.service.js), [su
 |---|---|---|---|---|---|
 | `riders:geo` | Sorted Set (GEO) | Latest rider coordinates (`lng`, `lat`) | Persistent (filtered by heartbeat) | `riders.service.js` | `riders.service.js`, `eta.service.js` |
 | `rider:heartbeat:<riderId>` | String | Timestamp indicating online rider | `RIDER_HEARTBEAT_TTL_SECONDS` (`60s`) | `riders.service.js` | `riders.service.js`, `eta.service.js` |
+| `ratelimit:<endpointKey>:ip:<ip>` | String (Counter) | Fixed-window IP quota (`auth:login`, `auth:register`) | `RATE_LIMIT_WINDOW_MS` (`60000ms` via `PEXPIRE`) | `rateLimiter.js` (Lua) | `rateLimiter.js` |
+| `ratelimit:<endpointKey>:user:<userId>` | String (Counter) | Fixed-window user quota (`orders:create`, `support:ask`, `riders:location`) | `RATE_LIMIT_WINDOW_MS` (`60000ms` via `PEXPIRE`) | `rateLimiter.js` (Lua) | `rateLimiter.js` |
 | `sse:ticket:<ticket>` | String (JSON) | Single-use SSE auth `{ userId, role, orderId }` | `SSE_TICKET_TTL_SECONDS` (`60s`) | `tracking.service.js` | `tracking.service.js` (`GETDEL`) |
 | `tracking:order:<orderId>` | Pub/Sub Channel | Live order status, assignment, & GPS events | Ephemeral Pub/Sub | `tracking.service.js` | `tracking.controller.js`, `socket.js` |
 | `rider:offers:<riderId>` | Pub/Sub Channel | Live `OFFER_CREATED` notifications | Ephemeral Pub/Sub | `dispatch.service.js` | `socket.js` |
 | `bull:order-dispatch:*` | BullMQ Keys | Queue `order-dispatch` jobs, locks, delays | `removeOnComplete: 500`, `removeOnFail: 500` | `outboxProcessor.js`, `dispatch.service.js` | `dispatch.worker.js`, `outboxProcessor.js` |
 
-*(Production Render Key Value sets `maxmemoryPolicy: noeviction` and `persistenceMode: journal-snapshot` so BullMQ queue keys are never evicted.)*
+*(Production Render Key Value sets `maxmemoryPolicy: noeviction` and `persistenceMode: journal-snapshot` so BullMQ queue keys are never evicted. Fixed-window `ratelimit:*` counters use `INCR` + `PEXPIRE`, so boundary bursts up to 2x limit across consecutive window edges are a known limitation.)*
 
 ---
 
@@ -494,7 +549,7 @@ Implemented in [support.service.js](src/modules/support/support.service.js), [su
 | `GET` | `/api/orders/:id` | `Bearer` (owner/participant/`admin`) | Fetch order details |
 | `GET` | `/api/orders/:id/track` | `Bearer` or `?ticket=` (participant/`admin`) | SSE live tracking stream |
 | `POST` | `/api/riders/:id/location` | `Bearer` (`rider` self or `admin`) | Update GPS + 60s heartbeat |
-| `GET` | `/api/riders/:id/offers` | `Bearer` (`rider` self or `admin`) | List `{ offers: [{ offer_id, order_id }] }` |
+| `GET` | `/api/riders/:id/offers` | `Bearer` (`rider` self or `admin`) | List `{ offers: [{ offer_id, order_id, batch_id?, order_ids?, stops?, total_route_distance_km? }] }` |
 | `POST` | `/api/riders/:id/offers/:offerId/accept` | `Bearer` (`rider` self or `admin`) | Accept unexpired `PENDING` offer |
 | `POST` | `/api/eval/actors` | Flag `ENABLE_EVAL_ACTORS=true` | Seed temporary actors & JWTs |
 | `POST` | `/api/payments/webhook` | `X-Signature: t=<sec>,v1=<hex>` | Verified `payment.succeeded` webhook |
@@ -542,6 +597,9 @@ Measured via `scripts/dispatch-benchmark.js` against **dedicated local Docker Mo
 - **SSE + Socket.IO Dual Support:** SSE (`GET /api/orders/:id/track`) satisfies simple HTTP streaming contracts with single-use tickets; Socket.IO supports bidirectional room subscriptions and rider `offers:sync`.
 - **Persisted Offers vs. Pub/Sub-Only Notifications:** MongoDB `PENDING` `Offer` is authoritative so offline/reconnecting riders never lose offers if Redis Pub/Sub has 0 subscribers.
 - **Haversine ETA vs. Road-Routing APIs:** Zero external API latency/cost, deterministic offline calculation, at the cost of straight-line approximation rather than road-network travel times.
+- **Fixed-Window Rate Limiting vs. Sliding-Log / Token-Bucket:** Single-round-trip Lua `INCR` + `PEXPIRE` keeps per-request Redis overhead minimal and atomic across API instances, with the known trade-off that requests straddling a fixed-window boundary can permit up to 2x the nominal limit.
+- **Surge Radius Expansion vs. Customer Surge Pricing:** Expanding the dispatch search radius (`10 km` → `12.5 km` / `15 km`) improves rider discovery during demand spikes without altering customer order totals or introducing dynamic fee complexity.
+- **Same-Restaurant Max-2-Order Batching vs. Multi-Restaurant / Unbounded Batching:** Capping batches at 2 paid `READY` orders from the same restaurant keeps pickup synchronization, detour bounds (`3 km`), and capacity invariants (`>= 2` slots) simple and reliable, while leaving >2-order or cross-restaurant batching out of scope.
 
 ---
 
