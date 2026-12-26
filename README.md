@@ -59,7 +59,7 @@ Tomato Live runs as a modular monolith split into two independent runtime proces
 4. **Redis:** High-frequency rider GPS geospatial index (`GEOADD` / `GEOSEARCH`), 60-second rider heartbeat TTL keys, BullMQ job queues, single-use SSE tracking tickets, and cross-process Pub/Sub for tracking and rider offer notifications.
 5. **AI Support Adapter (`src/modules/support/`):** OpenAI-compatible tool-calling integration grounded in server-retrieved MongoDB and Redis facts.
 
-*(A detailed architecture diagram and trade-off analysis will be documented separately in `ARCHITECTURE.md`.)*
+*(See [ARCHITECTURE.md](ARCHITECTURE.md) for detailed architecture diagrams, concurrency flows, and engineering trade-off analysis.)*
 
 ---
 
@@ -92,16 +92,22 @@ Verified against [package.json](package.json) and [.node-version](.node-version)
 | 4 | High-frequency rider GPS ingestion | Implemented & tested | `POST /api/riders/:id/location` (Redis pipeline) |
 | 5 | Redis GEO nearest-rider discovery | Implemented & tested | `GEOSEARCH` within `DISPATCH_SEARCH_RADIUS_KM` |
 | 6 | Rider heartbeat & 60s offline exclusion | Implemented & tested | `rider:heartbeat:<id>` with 60s TTL |
-| 7 | Asynchronous BullMQ rider dispatch | Implemented & tested | Outbox + BullMQ worker, round-based rotation & fairness |
+| 7 | Asynchronous BullMQ rider dispatch | Implemented & tested | Outbox + BullMQ worker, nearest-rider-first selection with fairness tie-breaking & round rotation |
 | 8 | 30-second offer expiration & reassignment | Implemented & tested | Delayed BullMQ `expire-offer` + atomic expiry-vs-accept race |
 | 9 | Atomic rider-capacity reservation | Implemented & tested | Conditional MongoDB update inside ACID transaction |
 | 10 | Duplicate-assignment prevention | Implemented & tested | Partial unique index on `Offer` (`PENDING` per order) + `Order` atomic CAS |
 | 11 | Transactional outbox & worker crash recovery | Implemented & tested | Recoverable leases, orphan `READY` reconciler, stalled-job recovery |
-| 12 | Payment HMAC-SHA256 webhook & replay protection | Implemented & tested | Raw-body `timingSafeEqual`, tolerance window, paise precision |
+| 12 | Payment HMAC-SHA256 webhook & replay protection | Implemented & tested | Raw-body `timingSafeEqual`, tolerance window, INR rupee input (<= 2 decimals) compared in exact integer paise; rejects non-finite/negative/mismatched totals (`400 PAYMENT_AMOUNT_MISMATCH`) |
 | 13 | SSE live tracking (`text/event-stream`) | Implemented & tested | Snapshot + buffered handoff, single-use `GETDEL` tickets, heartbeats |
 | 14 | Socket.IO tracking & rider offer sync | Implemented & tested | Room auth, `offers:sync` on reconnect, live `offer:created` |
 | 15 | Haversine-based ETA calculation | Implemented & tested | Pickup ETA (`READY`) and delivery ETA (`PICKED_UP`), straight-line estimate |
 | 16 | Grounded AI customer support | Implemented; live LLM verified once | Tool-calling + server-controlled factual templates (`AI_API_KEY` required) |
+
+### Optional Bonus Features
+
+1. **Redis-Backed API Rate Limiting (`src/middleware/rateLimiter.js`):** Atomic Redis sliding-window counters with independent per-user and per-IP quotas, `TRUST_PROXY` support, `429 RATE_LIMIT_EXCEEDED` with `Retry-After` and `X-RateLimit-*` headers, and fail-closed `503 RATE_LIMIT_UNAVAILABLE` on Redis errors. Excludes `/health`, `/docs`, `/api/eval/actors`, `/api/payments/webhook`, `/api/orders/:id/track`, and `/api/orders/:id/track-ticket`.
+2. **Surge-Aware Rider Assignment (`src/modules/dispatch/surge.service.js`):** Evaluates local demand-to-supply ratios (`NORMAL`, `ELEVATED`, `HIGH`) plus zero-supply positive-demand expansion up to `DISPATCH_MAX_SEARCH_RADIUS_KM` (`15 km`) using bounded multipliers (`1.25x` / `1.5x`). Affects dispatch search radius only (no surge customer pricing).
+3. **Two-Order Rider Batching (`src/modules/dispatch/batch.service.js`):** Matches two compatible same-restaurant `READY` orders within `DISPATCH_BATCH_MAX_STOP_GAP_KM` and `DISPATCH_BATCH_MAX_DETOUR_KM`, reserves 2 capacity slots atomically in one MongoDB transaction, generates a shared delivery route (`PICKUP` → `DELIVER` → `DELIVER`), and surfaces additive `batch_id`, `order_ids`, `stops`, and `total_route_distance_km` fields on `GET /api/riders/:id/offers` while preserving `offer_id` and `order_id`.
 
 ---
 
@@ -122,6 +128,7 @@ Tomato-Live/
 ├── .node-version                  # Pinned Node.js runtime (24.21.0)
 ├── .env.example                   # Environment variable template (no secrets)
 ├── .gitignore
+├── ARCHITECTURE.md                # Detailed architecture, data model & concurrency analysis
 ├── DEPLOYMENT_GUIDE.md            # Render + MongoDB Atlas deployment steps
 ├── FINAL_TEST_REPORT.md           # Phase 4.1 regression & benchmark report
 ├── SECURITY_AUDIT_REPORT.md       # Dependency security audit report
@@ -138,11 +145,11 @@ Tomato-Live/
 │   ├── worker.js                  # BullMQ worker + outbox poller entrypoint
 │   ├── config/                    # db.js, env.js, redis.js
 │   ├── docs/                      # openapi.js (OpenAPI 3.0.3 spec)
-│   ├── middleware/                # auth.js, errorHandler.js, validate.js
-│   ├── models/                    # IdempotencyKey, Offer, Order, OutboxEvent, User, WebhookEvent
+│   ├── middleware/                # auth.js, errorHandler.js, rateLimiter.js, validate.js
+│   ├── models/                    # Batch, IdempotencyKey, Offer, Order, OutboxEvent, User, WebhookEvent
 │   ├── modules/
 │   │   ├── auth/                  # Register, login, /me
-│   │   ├── dispatch/              # dispatch.queue.js, dispatch.service.js, dispatch.worker.js, outboxProcessor.js
+│   │   ├── dispatch/              # batch.service.js, dispatch.queue.js, dispatch.service.js, dispatch.worker.js, outboxProcessor.js, surge.service.js
 │   │   ├── eval/                  # POST /api/eval/actors (flag-gated)
 │   │   ├── orders/                # Order CRUD, idempotency, state machine
 │   │   ├── payments/              # HMAC webhook verification & idempotent processing
@@ -150,7 +157,7 @@ Tomato-Live/
 │   │   ├── support/               # AI provider adapter, grounded backend tools, templates
 │   │   └── tracking/              # SSE, Socket.IO, tracking pub/sub, Haversine ETA
 │   └── utils/                     # jwt.js, password.js
-└── tests/                         # 28 Vitest integration & unit test suites (254 tests)
+└── tests/                         # 32 Vitest integration & unit test suites (288 tests)
 ```
 
 ---
@@ -228,7 +235,16 @@ See [.env.example](.env.example) for the complete template. Never commit `.env` 
 | `ENABLE_EVAL_ACTORS` | Enables `POST /api/eval/actors` when `true` | Optional | `true` |
 | `PAYMENT_WEBHOOK_SECRET` | HMAC-SHA256 webhook secret | Required in prod | `your_payment_webhook_secret_here` |
 | `PAYMENT_WEBHOOK_TOLERANCE_SECONDS` | Max webhook timestamp skew (seconds) | Optional | `300` |
-| `DISPATCH_SEARCH_RADIUS_KM` | Rider GEO search radius in km | Optional | `10` |
+| `DISPATCH_SEARCH_RADIUS_KM` | Base rider GEO search radius in km | Optional | `10` |
+| `DISPATCH_MAX_SEARCH_RADIUS_KM` | Maximum surge-expanded search radius in km | Optional | `15` |
+| `DISPATCH_SURGE_ENABLED` | Enables surge-aware search radius expansion | Optional | `true` |
+| `DISPATCH_SURGE_ELEVATED_RATIO` | Demand/supply ratio threshold for `ELEVATED` surge | Optional | `1.5` |
+| `DISPATCH_SURGE_HIGH_RATIO` | Demand/supply ratio threshold for `HIGH` surge | Optional | `2.5` |
+| `DISPATCH_SURGE_ELEVATED_MULTIPLIER` | Radius multiplier for `ELEVATED` surge | Optional | `1.25` |
+| `DISPATCH_SURGE_HIGH_MULTIPLIER` | Radius multiplier for `HIGH` surge | Optional | `1.5` |
+| `DISPATCH_BATCHING_ENABLED` | Enables two-order same-restaurant rider batching | Optional | `true` |
+| `DISPATCH_BATCH_MAX_STOP_GAP_KM` | Max distance between two batched delivery stops (km) | Optional | `3` |
+| `DISPATCH_BATCH_MAX_DETOUR_KM` | Max route detour allowed for batching (km) | Optional | `3` |
 | `RIDER_HEARTBEAT_TTL_SECONDS` | Rider online heartbeat TTL in seconds | Optional | `60` |
 | `OFFER_EXPIRY_MS` | Rider offer acceptance window (ms) | Optional | `30000` |
 | `OUTBOX_POLL_INTERVAL_MS` | Outbox & reconciler poll interval (ms) | Optional | `500` |
@@ -247,9 +263,18 @@ See [.env.example](.env.example) for the complete template. Never commit `.env` 
 | `AI_TIMEOUT_MS` | LLM request timeout (ms) | Optional | `15000` |
 | `AI_MAX_TOOL_ITERATIONS` | Max LLM tool-calling loops | Optional | `4` |
 | `AI_MAX_TOOL_CALLS` | Max total tool executions per `/ask` | Optional | `8` |
+| `SUPPORT_PREP_DELAY_THRESHOLD_SECONDS` | `ACCEPTED` preparation delay threshold (s) | Optional | `900` |
 | `SUPPORT_DISPATCH_DELAY_THRESHOLD_SECONDS` | `READY` dispatch delay threshold (s) | Optional | `120` |
 | `SUPPORT_PICKUP_DELAY_THRESHOLD_SECONDS` | Rider pickup delay threshold (s) | Optional | `600` |
 | `SUPPORT_DELIVERY_DELAY_BUFFER_SECONDS` | `PICKED_UP` ETA buffer (s) | Optional | `300` |
+| `TRUST_PROXY` | Express `trust proxy` setting (`1` in `production`, `false` locally) | Optional | `1` (prod) / `false` |
+| `RATE_LIMIT_ENABLED` | Enables Redis-backed API rate limiting | Optional | `true` |
+| `RATE_LIMIT_WINDOW_MS` | Rate-limit sliding window duration (ms) | Optional | `60000` |
+| `RATE_LIMIT_LOGIN_MAX` | Max `POST /api/auth/login` requests per window | Optional | `20` |
+| `RATE_LIMIT_REGISTER_MAX` | Max `POST /api/auth/register` requests per window | Optional | `20` |
+| `RATE_LIMIT_ORDERS_MAX` | Max order requests per window | Optional | `20` |
+| `RATE_LIMIT_SUPPORT_MAX` | Max `POST /api/support/ask` requests per window | Optional | `10` |
+| `RATE_LIMIT_RIDER_LOCATION_MAX` | Max `POST /api/riders/:id/location` requests per window | Optional | `20` |
 
 ---
 
@@ -267,14 +292,14 @@ See [.env.example](.env.example) for the complete template. Never commit `.env` 
 | `GET` | `/api/orders/:id/track` | `Bearer` or `?ticket=` (order participants / `admin`) | Streams `text/event-stream` initial snapshot, live GPS, status, ETA, and heartbeats |
 | `POST` | `/api/orders/:id/track-ticket` | `Bearer` (order participants / `admin`) | Issues 60s single-use (`GETDEL`) SSE ticket scoped to user and order |
 | `POST` | `/api/riders/:id/location` | `Bearer` (matching `rider` or `admin`) | Updates Redis GEO + 60s heartbeat; broadcasts location & ETA to active assigned orders |
-| `GET` | `/api/riders/:id/offers` | `Bearer` (matching `rider` or `admin`) | Returns `{ "offers": [{ "offer_id", "order_id" }] }` for active `PENDING` offers |
-| `POST` | `/api/riders/:id/offers/:offerId/accept` | `Bearer` (matching `rider` or `admin`) | Atomically accepts `PENDING` unexpired offer, reserves capacity, and assigns order |
-| `POST` | `/api/eval/actors` | Flag `ENABLE_EVAL_ACTORS=true` | Seeds temporary `riders`, `restaurants`, `customers` with JWTs and `rider_capacity` |
-| `POST` | `/api/payments/webhook` | `X-Signature: t=<sec>,v1=<hex>` | Verifies raw-body HMAC-SHA256 signature & paise amount; marks `paymentStatus: SUCCEEDED` idempotently |
+| `GET` | `/api/riders/:id/offers` | `Bearer` (matching `rider` or `admin`) | Returns `{ "offers": [{ "offer_id", "order_id" }] }` for active `PENDING` offers, with additive `batch_id`, `order_ids`, `stops`, and `total_route_distance_km` fields on two-order batch offers |
+| `POST` | `/api/riders/:id/offers/:offerId/accept` | `Bearer` (matching `rider` or `admin`) | Atomically accepts `PENDING` unexpired offer (single or two-order batch), reserves capacity, and assigns order(s) |
+| `POST` | `/api/eval/actors` | Flag `ENABLE_EVAL_ACTORS=true` | Seeds temporary `riders`, `restaurants`, `customers` with JWTs and `rider_capacity` (excluded from rate limiting) |
+| `POST` | `/api/payments/webhook` | `X-Signature: t=<sec>,v1=<hex>` | Verifies raw-body HMAC-SHA256 signature & INR rupee amount (compared in exact integer paise); marks `paymentStatus: SUCCEEDED` idempotently (excluded from rate limiting) |
 | `POST` | `/api/support/ask` | `Bearer` (owner `customer`, `admin`) | Grounded AI support using backend tools & server-controlled factual templates |
 | `GET` | `/api/auth/me` | `Bearer` (any authenticated role) | Returns authenticated actor profile |
 
-*(Additional auth routes: `POST /api/auth/register` for customer signup and `POST /api/auth/login`.)*
+*(Additional auth routes: `POST /api/auth/register` for customer signup and `POST /api/auth/login`. Redis-backed rate limiting protects auth, orders, support, and rider location routes, while excluding `/health`, `/docs`, `/api/eval/actors`, `/api/payments/webhook`, `/api/orders/:id/track`, and `/api/orders/:id/track-ticket`.)*
 
 ---
 
@@ -302,10 +327,18 @@ PICKED_UP ──(assigned rider/admin)──────────────
 When an order transitions to `READY`:
 
 1. **Outbox → BullMQ:** `ORDER_READY` is persisted in the same MongoDB transaction as `status: READY`. `outboxProcessor.js` claims pending events with a recoverable lease and enqueues `dispatch-order`.
-2. **Online & Radius Discovery:** Queries Redis `GEOSEARCH` within `DISPATCH_SEARCH_RADIUS_KM` (`10 km`), then filters against `rider:heartbeat:<id>` keys (60s TTL). Rider clients are expected to send `POST /api/riders/:id/location` approximately every **5 seconds**.
-3. **Capacity & Round-Based Fairness:** Filters MongoDB riders with `isAvailable: true` and `activeOrderCount + reservedOrderCount < riderCapacity`. Excludes only riders already attempted in the current `dispatchRound`, sorting remaining candidates by **least recently offered** first, with distance as tie-breaker.
-4. **Atomic Reservation & 30s Offer:** Inside a MongoDB transaction, `dispatchOrder()` enforces `dispatchRound`, `dispatchGeneration`, and `dispatchRetryCount` fencing, reserves a slot (`$inc: { reservedOrderCount: 1 }`), creates a `PENDING` `Offer` (`expiresAt = now + 30s`), resets retry state only after reservation succeeds, and schedules a delayed BullMQ `expire-offer` job.
+2. **Online & Surge-Aware Radius Discovery:** Evaluates local demand-to-supply ratio (`surge.service.js`: `NORMAL`, `ELEVATED`, `HIGH`) and expands search radius from `DISPATCH_SEARCH_RADIUS_KM` (`10 km`) up to `DISPATCH_MAX_SEARCH_RADIUS_KM` (`15 km`) under elevated/high demand or when positive local demand sees zero available base-radius supply. Queries Redis `GEOSEARCH`, then filters against `rider:heartbeat:<id>` keys (60s TTL). Rider clients are expected to send `POST /api/riders/:id/location` approximately every **5 seconds**.
+3. **Nearest-Rider Selection & Round-Based Fairness:** Filters MongoDB riders with `isAvailable: true` and `activeOrderCount + reservedOrderCount < riderCapacity`. Excludes only riders already attempted in the current `dispatchRound`, sorting remaining candidates **nearest eligible rider first** (distance primary), with fairness (`lastOfferedAt`, `riderId`) as tie-breaker.
+4. **Atomic Reservation & 30s Offer:** Inside a MongoDB transaction, `dispatchOrder()` enforces `dispatchRound`, `dispatchGeneration`, and `dispatchRetryCount` fencing, reserves slot(s) (`$inc: { reservedOrderCount: 1 }` or `2` for a batch), creates a `PENDING` `Offer` (`expiresAt = now + 30s`), resets retry state only after reservation succeeds, and schedules a delayed BullMQ `expire-offer` job.
 5. **Expiry, Reassignment & Bounded Backoff:** On expiry, `expireOffer()` atomically transitions `PENDING → EXPIRED`, releases `reservedOrderCount`, and triggers the next dispatch. When all eligible riders in a round are exhausted (`ROUND_EXHAUSTED`), `dispatchRound` advances atomically and retries with bounded exponential backoff (`3s` → `30s`) using durable `dispatchRetryCount` and `nextDispatchRetryAt` fencing to prevent hot loops.
+
+### Two-Order Rider Batching
+
+When `DISPATCH_BATCHING_ENABLED=true`, `batch.service.js` looks for a second compatible `READY`, unassigned, paid order from the **same restaurant** before falling back to single-order dispatch:
+
+- **Compatibility Guards:** Stop separation must be within `DISPATCH_BATCH_MAX_STOP_GAP_KM` (`3 km`) and total route detour within `DISPATCH_BATCH_MAX_DETOUR_KM` (`3 km`), with no active `PENDING` offer on the partner order.
+- **Capacity & Atomic Claim:** Only riders with `riderCapacity - activeOrderCount - reservedOrderCount >= 2` are eligible. A single MongoDB transaction atomically reserves 2 slots, creates the `Batch` record with a shared route (`PICKUP` → `DELIVER` → `DELIVER`), and creates the `PENDING` `Offer` referencing both `orderIds`.
+- **Atomic Acceptance & Fallback:** Accepting or expiring a batch offer transitions both orders together (never partial acceptance). If no compatible partner order or `capacity >= 2` rider exists, the order dispatches normally as a single-order offer.
 
 ---
 
@@ -328,7 +361,7 @@ When an order transitions to `READY`:
 
 1. **Raw Body Signing:** Express captures exact raw request bytes (`req.rawBody`) before JSON parsing.
 2. **HMAC-SHA256 Verification:** Verifies `X-Signature: t=<unix_seconds>,v1=<hex_hmac_sha256>` against `HMAC_SHA256(PAYMENT_WEBHOOK_SECRET, "<timestamp>.<raw_body>")` using `crypto.timingSafeEqual()` and rejects timestamps outside `PAYMENT_WEBHOOK_TOLERANCE_SECONDS` (`300s`).
-3. **Exact Paise Precision & Replay Protection:** Converts amounts to integer paise (rejecting `> 2` decimal places, `NaN`, `Infinity`, or mismatched totals) and records `WebhookEvent` with a unique `eventId` index and payload SHA-256 hash inside the same MongoDB transaction that sets `Order.paymentStatus = 'SUCCEEDED'`. Duplicate identical events return idempotently; reused event IDs with modified payloads are rejected.
+3. **Exact Paise Precision & Replay Protection:** Accepts `data.amount` in **INR rupees** (a finite JSON number with at most two decimal places), converts both `data.amount` and `order.total` into integer **paise** for exact comparison (rejecting non-finite values, negative amounts, `> 2` decimal places, or mismatched totals with `400 PAYMENT_AMOUNT_MISMATCH`), and records `WebhookEvent` with a unique `eventId` index and payload SHA-256 hash inside the same MongoDB transaction that sets `Order.paymentStatus = 'SUCCEEDED'`. Duplicate identical events return idempotently; reused event IDs with modified payloads are rejected.
 
 ---
 
@@ -363,7 +396,7 @@ When `ENABLE_EVAL_ACTORS=true`, evaluators can seed temporary actors and JWTs vi
 }
 ```
 
-The endpoint returns `riders` (`id`, `token`, `capacity`), `restaurants` (`id`, `token`), `customers` (`id`, `token`), and `rider_capacity`. Use each returned `token` as `Authorization: Bearer <token>` on customer, restaurant, and rider endpoints.
+The endpoint returns `riders` (`id`, `token`, `capacity`), `restaurants` (`id`, `token`), `customers` (`id`, `token`), and `rider_capacity`. Use each returned `token` as `Authorization: Bearer <token>` on customer, restaurant, and rider endpoints. `POST /api/eval/actors` is excluded from API rate limiting; protected endpoints (such as `POST /api/riders/:id/location` at `20` req/min per rider by default) enforce Redis-backed rate limits.
 
 ---
 
@@ -381,6 +414,9 @@ The endpoint returns `riders` (`id`, `token`, `capacity`), `restaurants` (`id`, 
 - **Throughput & Completion:** `300` assigned, `300` delivered, `0` unassigned in **`26.57s`** (`11.29 orders/sec`)
 - **Invariants:** `0` duplicate assignments, `0` rider capacity violations
 - **Forced Worker Crash Recovery:** Worker 1 was force-killed after claiming an active `dispatch-order` job; Worker 2 recovered the stalled job in **`~20.856s`**, creating exactly `1` valid offer with consistent rider capacity and passing all recovery assertions.
+
+### Isolated Two-Order Batching Verification
+- **Scale & Outcome (isolated `tomato_live_test`):** `6` orders submitted → `2` batches created (`4` orders batched), `1` single-order fallback, `1` order remained `READY` and unassigned (`NO_CAPACITY`), `0` capacity violations, `0` double assignments.
 
 ---
 
@@ -404,7 +440,7 @@ AI coding assistants were used during development for:
 - Code review, security audit checks, and regression test scaffolding
 - Documentation drafting and OpenAPI alignment
 
-*(Confirmation placeholder: exact external AI model/provider session logs used during local IDE development are not tracked inside the repository; all code, tests, security audits, and deployments were executed and verified directly by the project developer.)*
+All application code, automated tests, security audits, and deployments were executed and verified directly against the repository and target infrastructure.
 
 ---
 
