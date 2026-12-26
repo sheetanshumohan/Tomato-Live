@@ -10,6 +10,7 @@ const { findNearbyOnlineRiders } = require('../riders/riders.service');
 const { getDispatchQueue } = require('./dispatch.queue');
 const trackingService = require('../tracking/tracking.service');
 const etaService = require('../tracking/eta.service');
+const surgeService = require('./surge.service');
 
 const ACTIVE_BULLMQ_STATES = new Set(['waiting', 'delayed', 'active', 'prioritized']);
 
@@ -435,7 +436,20 @@ async function dispatchOrder(orderId, options = {}) {
   }
 
   const { lat, lng } = restaurant.location;
-  const nearbyOnline = await findNearbyOnlineRiders({ lng, lat, radiusKm: searchRadiusKm });
+  const surgeEval = await surgeService.evaluateLocalSurge({
+    restaurantId: restaurant.id,
+    lat,
+    lng,
+    baseRadiusKm: searchRadiusKm,
+    ...options,
+  });
+  const effectiveSearchRadiusKm = surgeEval.effectiveRadiusKm;
+
+  const nearbyOnline = await findNearbyOnlineRiders({
+    lng,
+    lat,
+    radiusKm: effectiveSearchRadiusKm,
+  });
   const nearbyIds = nearbyOnline.map((r) => r.riderId);
   const distanceByRider = new Map(nearbyOnline.map((r) => [r.riderId, r.distanceKm ?? 0]));
 
@@ -479,6 +493,12 @@ async function dispatchOrder(orderId, options = {}) {
 
   const diag = {
     ...baseLog,
+    surgeLevel: surgeEval.surgeLevel,
+    surgeRatio: surgeEval.surgeRatio,
+    localDemandCount: surgeEval.localDemandCount,
+    localSupplyCount: surgeEval.localSupplyCount,
+    baseSearchRadiusKm: surgeEval.baseRadiusKm,
+    effectiveSearchRadiusKm,
     nearbyRiderCount: nearbyOnline.length,
     onlineRiderCount: nearbyOnline.length,
     databaseEligibleRiderCount: eligibleUsers.length,
@@ -660,13 +680,20 @@ async function dispatchOrder(orderId, options = {}) {
       });
     }
 
+    const selectedRiderDistanceKm = distanceByRider.get(createdOffer.riderId) ?? null;
     logDispatchOutcome({
       ...diag,
       selectedRiderId: createdOffer.riderId,
+      selectedRiderDistanceKm,
       outcome: 'OFFER_CREATED',
       nextDispatchRetryAt: null,
     });
-    return { dispatched: true, offer: createdOffer };
+    return {
+      dispatched: true,
+      offer: createdOffer,
+      selectedRiderDistanceKm,
+      surge: surgeEval,
+    };
   }
 
   let failureReason = 'NO_ELIGIBLE_RIDERS';
@@ -773,6 +800,7 @@ async function dispatchOrder(orderId, options = {}) {
     retryDelayMs: nextDelay,
     retryCount: claimedRetry.dispatchRetryCount,
     nextDispatchRetryAt: nextRetryAt.toISOString(),
+    surge: surgeEval,
   };
 }
 

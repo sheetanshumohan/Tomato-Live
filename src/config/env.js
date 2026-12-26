@@ -21,6 +21,15 @@ const envSchema = z.object({
 
   // Phase 2: Location & Dispatch configuration
   DISPATCH_SEARCH_RADIUS_KM: z.coerce.number().positive().default(10),
+  DISPATCH_MAX_SEARCH_RADIUS_KM: z.coerce.number().positive().default(15),
+  DISPATCH_SURGE_ENABLED: z
+    .string()
+    .optional()
+    .transform((val) => (val === undefined ? true : val !== 'false' && val !== '0')),
+  DISPATCH_SURGE_ELEVATED_RATIO: z.coerce.number().positive().default(1.5),
+  DISPATCH_SURGE_HIGH_RATIO: z.coerce.number().positive().default(2.5),
+  DISPATCH_SURGE_ELEVATED_MULTIPLIER: z.coerce.number().min(1).default(1.25),
+  DISPATCH_SURGE_HIGH_MULTIPLIER: z.coerce.number().min(1).default(1.5),
   RIDER_HEARTBEAT_TTL_SECONDS: z.coerce.number().int().positive().default(60),
   OFFER_EXPIRY_MS: z.coerce.number().int().positive().default(30000),
   OUTBOX_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(500),
@@ -69,9 +78,35 @@ const envSchema = z.object({
   RATE_LIMIT_ORDERS_MAX: z.coerce.number().int().positive().default(20),
   RATE_LIMIT_SUPPORT_MAX: z.coerce.number().int().positive().default(10),
   RATE_LIMIT_RIDER_LOCATION_MAX: z.coerce.number().int().positive().default(20),
+}).superRefine((data, ctx) => {
+  if (data.DISPATCH_MAX_SEARCH_RADIUS_KM < data.DISPATCH_SEARCH_RADIUS_KM) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['DISPATCH_MAX_SEARCH_RADIUS_KM'],
+      message: 'DISPATCH_MAX_SEARCH_RADIUS_KM must be >= DISPATCH_SEARCH_RADIUS_KM',
+    });
+  }
+  if (data.DISPATCH_SURGE_HIGH_RATIO < data.DISPATCH_SURGE_ELEVATED_RATIO) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['DISPATCH_SURGE_HIGH_RATIO'],
+      message: 'DISPATCH_SURGE_HIGH_RATIO must be >= DISPATCH_SURGE_ELEVATED_RATIO',
+    });
+  }
+  if (data.DISPATCH_SURGE_HIGH_MULTIPLIER < data.DISPATCH_SURGE_ELEVATED_MULTIPLIER) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['DISPATCH_SURGE_HIGH_MULTIPLIER'],
+      message: 'DISPATCH_SURGE_HIGH_MULTIPLIER must be >= DISPATCH_SURGE_ELEVATED_MULTIPLIER',
+    });
+  }
 });
 
-const parsed = envSchema.safeParse(process.env);
+function validateEnv(rawEnv = process.env) {
+  return envSchema.safeParse(rawEnv);
+}
+
+const parsed = validateEnv(process.env);
 
 if (!parsed.success) {
   console.error('Invalid environment configuration:', parsed.error.flatten().fieldErrors);
@@ -122,5 +157,7 @@ config.SOCKET_ALLOWED_ORIGINS_LIST = config.SOCKET_ALLOWED_ORIGINS
 if (config.TRUST_PROXY === undefined) {
   config.TRUST_PROXY = config.NODE_ENV === 'production' ? 1 : false;
 }
+
+config.validateEnv = validateEnv;
 
 module.exports = config;
