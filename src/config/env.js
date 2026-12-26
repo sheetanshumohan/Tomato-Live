@@ -47,6 +47,28 @@ const envSchema = z.object({
   SUPPORT_DISPATCH_DELAY_THRESHOLD_SECONDS: z.coerce.number().int().positive().default(120),
   SUPPORT_PICKUP_DELAY_THRESHOLD_SECONDS: z.coerce.number().int().positive().default(600),
   SUPPORT_DELIVERY_DELAY_BUFFER_SECONDS: z.coerce.number().int().positive().default(300),
+
+  // Phase 5.1: Redis-backed API Rate Limiting
+  TRUST_PROXY: z
+    .string()
+    .optional()
+    .transform((val) => {
+      if (val === undefined || val === '') return undefined;
+      if (val === 'true') return true;
+      if (val === 'false') return false;
+      const num = Number(val);
+      return Number.isNaN(num) ? val : num;
+    }),
+  RATE_LIMIT_ENABLED: z
+    .string()
+    .optional()
+    .transform((val) => (val === undefined ? true : val !== 'false' && val !== '0')),
+  RATE_LIMIT_WINDOW_MS: z.coerce.number().int().positive().default(60000),
+  RATE_LIMIT_LOGIN_MAX: z.coerce.number().int().positive().default(20),
+  RATE_LIMIT_REGISTER_MAX: z.coerce.number().int().positive().default(20),
+  RATE_LIMIT_ORDERS_MAX: z.coerce.number().int().positive().default(20),
+  RATE_LIMIT_SUPPORT_MAX: z.coerce.number().int().positive().default(10),
+  RATE_LIMIT_RIDER_LOCATION_MAX: z.coerce.number().int().positive().default(20),
 });
 
 const parsed = envSchema.safeParse(process.env);
@@ -96,5 +118,9 @@ config.SOCKET_ALLOWED_ORIGINS_LIST = config.SOCKET_ALLOWED_ORIGINS
   .split(',')
   .map((s) => s.trim())
   .filter(Boolean);
+
+if (config.TRUST_PROXY === undefined) {
+  config.TRUST_PROXY = config.NODE_ENV === 'production' ? 1 : false;
+}
 
 module.exports = config;

@@ -1,6 +1,8 @@
 const express = require('express');
+const env = require('../../config/env');
 const ridersController = require('./riders.controller');
 const { authenticate, authorize } = require('../../middleware/auth');
+const { createRateLimiter } = require('../../middleware/rateLimiter');
 const { validate } = require('../../middleware/validate');
 const {
   updateLocationSchema,
@@ -10,10 +12,17 @@ const {
 
 const router = express.Router();
 
+const riderLocationLimiter = createRateLimiter({
+  endpointKey: 'riders:location',
+  keyType: 'user',
+  max: () => env.RATE_LIMIT_RIDER_LOCATION_MAX,
+});
+
 router.post(
   '/:id/location',
   authenticate,
   authorize('rider', 'admin'),
+  riderLocationLimiter,
   validate(updateLocationSchema),
   ridersController.updateLocation
 );

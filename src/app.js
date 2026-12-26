@@ -16,6 +16,7 @@ const supportRoutes = require('./modules/support/support.routes');
 const evalRoutes = require('./modules/eval/eval.routes');
 
 const app = express();
+app.set('trust proxy', env.TRUST_PROXY);
 
 const allowedOrigins = (env.SOCKET_ALLOWED_ORIGINS || '')
   .split(',')
