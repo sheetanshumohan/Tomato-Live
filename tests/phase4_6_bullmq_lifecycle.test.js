@@ -221,18 +221,26 @@ describe('Phase 4.6 — BullMQ Delayed-Job Lifecycle, Cleanup & Worker Recovery'
 
     const workerHandle = createDispatchWorker({ concurrency: 2 });
     try {
-      await new Promise((resolve) => setTimeout(resolve, 700));
+      const deadline = Date.now() + 5000;
+      let firstOffer = null;
+      let secondOffer = null;
+      while (Date.now() < deadline) {
+        firstOffer = await Offer.findOne({ offerId: firstOfferId }).lean();
+        secondOffer = await Offer.findOne({
+          orderId,
+          offerId: { $ne: firstOfferId },
+        }).lean();
+        if (firstOffer?.status === 'EXPIRED' && secondOffer) {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
 
-      const firstOffer = await Offer.findOne({ offerId: firstOfferId }).lean();
       expect(firstOffer.status).toBe('EXPIRED');
 
       const rider1 = await User.findOne({ id: riders[0].id }).lean();
       expect(rider1.reservedOrderCount).toBe(0);
 
-      const secondOffer = await Offer.findOne({
-        orderId,
-        offerId: { $ne: firstOfferId },
-      }).lean();
       expect(secondOffer).not.toBeNull();
       expect(secondOffer.riderId).toBe(riders[1].id);
     } finally {

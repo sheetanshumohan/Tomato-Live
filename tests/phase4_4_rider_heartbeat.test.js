@@ -186,7 +186,10 @@ describe('Phase 4.4 — Rider Offline Detection, Heartbeat Expiry & Dispatch Eli
       { heartbeatTtlSeconds: 1 }
     );
 
-    await new Promise((resolve) => setTimeout(resolve, 1200));
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline && (await redis.exists(hbKey)) === 1) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
 
     // Stale GEO entry still exists, but heartbeat key has expired
     const pos = await redis.geopos(ridersService.RIDERS_GEO_KEY, rider.id);
@@ -199,7 +202,7 @@ describe('Phase 4.4 — Rider Offline Detection, Heartbeat Expiry & Dispatch Eli
       radiusKm: 10,
     });
     expect(nearby).toEqual([]);
-  });
+  }, 15000);
 
   it('Scenario D: offline rider is excluded while eligible online rider receives dispatch', async () => {
     const { riders, restaurant, restDoc, customer } = await setupActors(2);
