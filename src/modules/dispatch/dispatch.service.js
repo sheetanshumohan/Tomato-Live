@@ -485,10 +485,13 @@ async function dispatchOrder(orderId, options = {}) {
   const candidateIds = nearbyIds
     .filter((id) => eligibleSet.has(id) && !attemptedInRoundIds.has(id))
     .sort((a, b) => {
+      const distA = distanceByRider.get(a) || 0;
+      const distB = distanceByRider.get(b) || 0;
+      if (Math.abs(distA - distB) > 1e-6) return distA - distB;
       const lastA = lastOfferedAtByRider.get(a) || 0;
       const lastB = lastOfferedAtByRider.get(b) || 0;
       if (lastA !== lastB) return lastA - lastB;
-      return (distanceByRider.get(a) || 0) - (distanceByRider.get(b) || 0);
+      return a.localeCompare(b);
     });
 
   const diag = {

@@ -110,7 +110,14 @@ async function evaluateLocalSurge({ restaurantId, lat, lng, baseRadiusKm, ...opt
     ]);
 
     const surgeRatio = Number((localDemandCount / Math.max(localSupplyCount, 1)).toFixed(2));
-    const surgeLevel = classifySurgeLevel(surgeRatio, elevatedRatio, highRatio);
+    // Zero available base-radius supply with positive demand triggers HIGH expansion;
+    // zero demand with zero supply stays NORMAL without unnecessary expansion.
+    const surgeLevel =
+      localDemandCount > 0 && localSupplyCount === 0
+        ? SURGE_LEVELS.HIGH
+        : localDemandCount === 0
+          ? SURGE_LEVELS.NORMAL
+          : classifySurgeLevel(surgeRatio, elevatedRatio, highRatio);
 
     let multiplier = 1;
     if (surgeLevel === SURGE_LEVELS.HIGH) {

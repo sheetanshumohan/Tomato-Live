@@ -183,7 +183,7 @@ describe('Phase 4.3.4 — Round-Based Rider Dispatch & Notification Reliability'
     }
   });
 
-  it('8. prefers least-recently-offered rider over geographically closer rider in the next round', async () => {
+  it('8. prefers geographically nearest eligible rider over lastOfferedAt in the next round', async () => {
     const { riders, restaurants, customers } = await seedActors({ riders: 2, capacity: 1 });
     await User.updateOne({ id: restaurants[0].id }, { $set: { location: { lat: 27.1767, lng: 78.0081 } } });
     // Rider 0 is closer, Rider 1 is farther
@@ -218,8 +218,8 @@ describe('Phase 4.3.4 — Round-Based Rider Dispatch & Notification Reliability'
 
     const res = await dispatchService.dispatchOrder(orderId, { scheduleQueueJobs: false });
     expect(res.dispatched).toBe(true);
-    // Rider 1 was offered less recently, so Rider 1 wins despite Rider 0 being closer
-    expect(res.offer.riderId).toBe(riders[1].id);
+    // Rider 0 is geographically closer, so Rider 0 wins despite Rider 1 having an older lastOfferedAt
+    expect(res.offer.riderId).toBe(riders[0].id);
     expect(res.offer.dispatchRound).toBe(1);
     expect(res.offer.attemptNumber).toBe(3);
   });

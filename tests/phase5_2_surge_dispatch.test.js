@@ -196,26 +196,28 @@ describe('Phase 5.2 — Surge-Aware Rider Assignment', () => {
     expect(res.selectedRiderDistanceKm).toBeLessThan(1);
   });
 
-  it('Scenario E: expanded-radius rider (~11.5 km) is unreachable in NORMAL mode but assigned during ELEVATED surge', async () => {
+  it('Scenario E: expanded-radius rider (~11.5 km) is unreachable in NORMAL (surge disabled) but assigned when surge expands', async () => {
     const { riders, restaurant, customer } = await setupActors(1);
     const expandedRider = riders[0];
     await setRiderLocation(expandedRider, EXPANDED_COORDS);
 
-    // 1 READY order, 0 riders in 10 km -> ratio = 1/1 = 1.0 (NORMAL, 10 km) -> not found
+    // With surge disabled (10 km base only), 11.5 km rider is not found
     const o1 = await createReadyOrder({ customer, restaurant, key: 'srg-e-1' });
-    const resNormal = await dispatchService.dispatchOrder(o1, { scheduleQueueJobs: false });
+    const resNormal = await dispatchService.dispatchOrder(o1, {
+      scheduleQueueJobs: false,
+      surgeEnabled: false,
+    });
     expect(resNormal.dispatched).toBe(false);
     expect(resNormal.surge.surgeLevel).toBe('NORMAL');
     expect(resNormal.surge.effectiveRadiusKm).toBe(10);
 
-    // Clear cooldown, add a 2nd READY order -> ratio = 2/1 = 2.0 (ELEVATED, 12.5 km) -> reaches 11.5 km rider
+    // Clear cooldown and enable surge: 1 READY order + 0 riders in 10 km -> HIGH (15 km) -> reaches 11.5 km rider
     await Order.updateOne({ id: o1 }, { $set: { nextDispatchRetryAt: null } });
-    await createReadyOrder({ customer, restaurant, key: 'srg-e-2' });
 
     const resSurge = await dispatchService.dispatchOrder(o1, { scheduleQueueJobs: false });
     expect(resSurge.dispatched).toBe(true);
-    expect(resSurge.surge.surgeLevel).toBe('ELEVATED');
-    expect(resSurge.surge.effectiveRadiusKm).toBe(12.5);
+    expect(resSurge.surge.surgeLevel).toBe('HIGH');
+    expect(resSurge.surge.effectiveRadiusKm).toBe(15);
     expect(resSurge.offer.riderId).toBe(expandedRider.id);
   });
 
