@@ -66,8 +66,17 @@ app.get('/health', async (_req, res) => {
 app.get('/docs/openapi.json', (_req, res) => {
   return res.status(200).json(openApiSpec);
 });
-app.get('/docs', swaggerUi.setup(openApiSpec));
-app.use('/docs', swaggerUi.serve, swaggerUi.setup(openApiSpec));
+const swaggerHtmlHandler = swaggerUi.setup(openApiSpec);
+app.get('/docs', (req, res, next) => {
+  if (req.originalUrl === '/docs' || req.originalUrl.startsWith('/docs?')) {
+    const html = swaggerUi
+      .generateHTML(openApiSpec)
+      .replace(/(href|src)="\.\/swagger-ui/g, '$1="/docs/swagger-ui');
+    return res.status(200).type('html').send(html);
+  }
+  return next();
+});
+app.use('/docs', swaggerUi.serve, swaggerHtmlHandler);
 
 app.use('/api/auth', authRoutes);
 app.use('/api/orders', ordersRoutes);

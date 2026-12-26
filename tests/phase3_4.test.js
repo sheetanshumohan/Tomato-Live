@@ -137,4 +137,38 @@ describe('Phase 3.4 — OpenAPI & Swagger Documentation', () => {
     expect(raw).not.toContain('do_not_leak');
     expect(raw).not.toContain('do-not-leak');
   });
+
+  it('14. GET /docs and GET /docs/ serve HTML with /docs-prefixed Swagger asset references', async () => {
+    const docsRes = await request(app).get('/docs');
+    expect(docsRes.status).toBe(200);
+    expect(docsRes.headers['content-type']).toContain('text/html');
+    expect(docsRes.text).toContain('href="/docs/swagger-ui.css"');
+    expect(docsRes.text).toContain('src="/docs/swagger-ui-bundle.js"');
+    expect(docsRes.text).toContain('src="/docs/swagger-ui-standalone-preset.js"');
+    expect(docsRes.text).toContain('src="/docs/swagger-ui-init.js"');
+    expect(docsRes.text).not.toContain('./swagger-ui');
+
+    const docsSlashRes = await request(app).get('/docs/');
+    expect(docsSlashRes.status).toBe(200);
+    expect(docsSlashRes.headers['content-type']).toContain('text/html');
+  });
+
+  it('15. serves Swagger UI CSS and JS assets under /docs with proper content types', async () => {
+    const cssRes = await request(app).get('/docs/swagger-ui.css');
+    expect(cssRes.status).toBe(200);
+    expect(cssRes.headers['content-type']).toContain('text/css');
+
+    for (const jsAsset of [
+      '/docs/swagger-ui-bundle.js',
+      '/docs/swagger-ui-standalone-preset.js',
+      '/docs/swagger-ui-init.js',
+    ]) {
+      const jsRes = await request(app).get(jsAsset);
+      expect(jsRes.status).toBe(200);
+      expect(jsRes.headers['content-type']).toMatch(/javascript/);
+    }
+
+    const rootAsset = await request(app).get('/swagger-ui-bundle.js');
+    expect(rootAsset.status).toBe(404);
+  });
 });
