@@ -19,7 +19,7 @@ const openApiSpec = {
       '## Payment Webhook Security',
       '- `POST /api/payments/webhook` is authenticated via `X-Signature: t=<unix_seconds>,v1=<hex_hmac_sha256>` computed as `HMAC_SHA256(PAYMENT_WEBHOOK_SECRET, "<timestamp>.<exact_raw_body>")`.',
       '- Timestamps outside `PAYMENT_WEBHOOK_TOLERANCE_SECONDS` (default 300s) are rejected (`401`).',
-      '- Amounts are validated in integer minor units (paise, max 2 decimal places) against `order.total`.',
+      '- Amounts are accepted in INR rupees (max 2 decimal places) and converted internally to integer paise for exact comparison against `order.total`.',
       '',
       '## Evaluation Actors',
       '- `POST /api/eval/actors` is exposed only when `ENABLE_EVAL_ACTORS=true`.',
@@ -300,7 +300,8 @@ const openApiSpec = {
               order_id: { type: 'string', example: 'order-uuid' },
               amount: {
                 type: 'number',
-                description: 'Must match order.total in exact minor units (paise, <= 2 decimal places).',
+                description:
+                  'Payment amount in INR rupees (<= 2 decimal places). For example, 250 represents ₹250. The backend converts the amount to integer paise internally for exact comparison with order.total.',
                 example: 250,
               },
             },
@@ -676,7 +677,7 @@ const openApiSpec = {
         },
         responses: {
           200: { description: 'Payment processed (or duplicate event acknowledged idempotently)' },
-          400: { description: 'Malformed JSON, unsupported event, or amount mismatch (paise)' },
+          400: { description: 'Malformed JSON, unsupported event, invalid rupee precision, or amount mismatch' },
           401: { description: 'Missing, malformed, invalid, or expired X-Signature' },
           404: { description: 'Order not found' },
           409: { description: 'Event ID reused with conflicting payload' },
