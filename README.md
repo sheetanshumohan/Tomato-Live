@@ -150,7 +150,7 @@ Tomato-Live/
 │   │   ├── support/               # AI provider adapter, grounded backend tools, templates
 │   │   └── tracking/              # SSE, Socket.IO, tracking pub/sub, Haversine ETA
 │   └── utils/                     # jwt.js, password.js
-└── tests/                         # 21 Vitest integration & unit test suites (201 tests)
+└── tests/                         # 28 Vitest integration & unit test suites (254 tests)
 ```
 
 ---
@@ -370,7 +370,7 @@ The endpoint returns `riders` (`id`, `token`, `capacity`), `restaurants` (`id`, 
 ## Q. Testing & Benchmark Results
 
 ### Automated Regression Suite (`npm test`)
-- **Result:** `21` test files passed, `201` tests passed, `0` failed (`83.34s`).
+- **Result:** `28` test files passed, `254` tests passed, `0` failed (`263.22s`).
 - Runs against real MongoDB replica set (`rs0`) and Redis (mocking only external LLM HTTP calls in AI tests).
 
 ### Isolated Local Dispatch Benchmark (`npm run benchmark:dispatch`)
