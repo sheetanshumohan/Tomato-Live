@@ -357,7 +357,7 @@ sequenceDiagram
     R1->>DB: acceptOffer: findOneAndUpdate Offer { status: PENDING, expiresAt > now } -> ACCEPTED
     W1->>DB: expireOffer: findOneAndUpdate Offer { status: PENDING, expiresAt <= now } -> EXPIRED
   end
-  Note over DB: Document write lock serializes both updates; only one matches PENDING + time predicate
+  Note over DB: Document write lock serializes both updates, only one matches PENDING and time predicate
   alt Accept wins (expiresAt > now)
     DB-->>R1: Offer=ACCEPTED, Order.assignedRiderId=R1, R1 reservedOrderCount -1 & activeOrderCount +1
     DB-->>W1: matched=null -> expireOffer returns { expired: false }
@@ -394,12 +394,12 @@ Implemented in [outboxProcessor.js](src/modules/dispatch/outboxProcessor.js) (`s
 sequenceDiagram
   participant W1 as Worker 1 (Crashes mid-job)
   participant Q as BullMQ / Redis
-  participant W2 as Worker 2 + Outbox Poller
+  participant W2 as Worker 2 and Outbox Poller
   participant DB as MongoDB
 
   W1->>Q: Claim dispatch-order (state=ACTIVE, lockDuration=15s)
   W1--xW1: Unclean process kill (SIGKILL / taskkill) before Offer created
-  Note over Q: Lock expires after 15s; stalledInterval (10s) detects abandoned ACTIVE job
+  Note over Q: Lock expires after 15s, stalledInterval 10s detects abandoned ACTIVE job
   Q->>W2: Re-queue stalled dispatch-order job
   W2->>DB: Transaction: reserve rider + create PENDING Offer
   W2->>Q: Schedule 30s expire-offer job
